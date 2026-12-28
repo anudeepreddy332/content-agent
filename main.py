@@ -22,6 +22,7 @@ import uuid
 import json
 from pathlib import Path
 from agent.graph import build_graph
+from agent.runtime_guardrails import GuardrailViolation, require_safe_input
 from agent.nodes import semantic_verification_accepted
 from agent.semantic_trace import (
     embed_semantic_trace,
@@ -216,6 +217,7 @@ def _build_initial_state(
     discarded."""
     from agent.claim_inventory import normalize_brief_requirements
 
+    require_safe_input("run_submission", topic, card_id, series, category, brief_requirements)
     return {
         "topic": topic,
         "slug": slug,
@@ -321,6 +323,17 @@ def run(topic, card_id, series, auto, brief_requirements_json):
             f"Copy .env.example to .env and fill in the missing values."
         )
 
+    brief_reqs = None
+    if brief_requirements_json:
+        try:
+            brief_reqs = json.loads(Path(brief_requirements_json).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise click.UsageError("Invalid brief requirements JSON.") from None
+    try:
+        require_safe_input("cli_submission", topic, card_id, series, brief_reqs)
+    except GuardrailViolation as exc:
+        raise click.UsageError(str(exc)) from None
+
     os.environ["HITL_AUTO_APPROVE"] = "1" if auto else "0"
 
     # Auto-on, OFF by default — see observability/tracing.py. Enables when
@@ -329,12 +342,8 @@ def run(topic, card_id, series, auto, brief_requirements_json):
 
     slug = _make_slug(topic)
     if not slug:
-        raise click.UsageError(f"Topic {topic!r} produces an empty slug.")
+        raise click.UsageError("Topic produces an empty slug.")
     run_id = str(uuid.uuid4())
-
-    brief_reqs = None
-    if brief_requirements_json:
-        brief_reqs = json.loads(Path(brief_requirements_json).read_text(encoding="utf-8"))
 
     initial_state = _build_initial_state(
         topic, slug, card_id, series, run_id, brief_requirements=brief_reqs,

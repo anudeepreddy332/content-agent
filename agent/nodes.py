@@ -21,6 +21,9 @@ from pathlib import Path
 from openai import OpenAI, RateLimitError, APIConnectionError, APITimeoutError, InternalServerError
 from dotenv import load_dotenv
 from agent import workflow
+from agent.runtime_guardrails import (
+    GuardrailViolation, require_safe_run_input, require_safe_evidence, screen_evidence,
+)
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 load_dotenv()
 
@@ -412,6 +415,8 @@ def draft_node(state: AgentState) -> dict:
         - API timeout or rate limit: existing transport retries, then execution failure
         - Cost/episode allowance: enforced by the production graph draft wrapper
     """
+    require_safe_run_input(state)
+    require_safe_evidence(state)
     log = get_logger("draft_node")
     t_start = time.time()
     workflow.mark_draft_failure_phase("client_prompt_initialization")
@@ -703,6 +708,10 @@ def retrieve_node(state: AgentState) -> dict:
 
     t_start = time.time()
 
+    try:
+        require_safe_run_input(state)
+    except GuardrailViolation:
+        return workflow.terminal("policy_blocked", "Input rejected by runtime guardrail.")
     topic = state["topic"]
 
     # Generate targeted search queries
@@ -720,6 +729,7 @@ def retrieve_node(state: AgentState) -> dict:
     # Web search - deduplicate by URL across all queries
     seen_urls = set()
     web_sources = []
+    excluded_count = 0
 
     # Declare before the first loop so Tavily errors can be captured there too
     new_error_log = list(state.get("error_log", []))
@@ -734,7 +744,9 @@ def retrieve_node(state: AgentState) -> dict:
                         run_id=state["run_id"], query=query, error=str(e))
             continue
 
-        for r in results:
+        safe_results = screen_evidence(results, kind="web")
+        excluded_count += len(results) - len(safe_results)
+        for r in safe_results:
             if r["url"] not in seen_urls:
                 seen_urls.add(r["url"])
                 web_sources.append(r)
@@ -779,7 +791,9 @@ def retrieve_node(state: AgentState) -> dict:
                             run_id=state["run_id"], query=query, error=str(e))
                 continue
 
-            for r in results:
+            safe_results = screen_evidence(results, kind="web")
+            excluded_count += len(results) - len(safe_results)
+            for r in safe_results:
                 if r["url"] not in seen_urls:
                     seen_urls.add(r["url"])
                     web_sources.append(r)
@@ -800,7 +814,8 @@ def retrieve_node(state: AgentState) -> dict:
     from agent.kb_backend import retrieve_kb
 
     qualified = retrieve_kb(kb_query, n_seeds=5)
-    kb_results = qualified["kb_results"]
+    kb_results = screen_evidence(qualified["kb_results"], kind="kb")
+    excluded_count += len(qualified["kb_results"]) - len(kb_results)
 
     latency = int((time.time() - t_start) * 1000)
     existing_latency = state.get("latency_ms", {})
@@ -813,6 +828,7 @@ def retrieve_node(state: AgentState) -> dict:
         run_id=state["run_id"],
         web_sources=len(web_sources),
         kb_results=len(kb_results),
+        guardrail_excluded_count=excluded_count,
         kb_backend=qualified.get("kb_backend"),
         collection_name=qualified.get("collection_name"),
         qdrant_reads=qualified.get("qdrant_reads", 0),
@@ -825,6 +841,8 @@ def retrieve_node(state: AgentState) -> dict:
         "kb_results": kb_results,
         "latency_ms": existing_latency,
         "error_log": new_error_log,
+        **(workflow.terminal("terminal_quality_exhausted")
+           if excluded_count and not web_sources and not kb_results else {}),
     }
 
 
@@ -1231,6 +1249,12 @@ def verify_node(state: AgentState) -> dict:
     Claim inventory completeness (recall vs everything the draft truly says)
     remains ``CLAIM_COMPLETENESS`` (``unknown``) until separately calibrated.
     """
+    try:
+        require_safe_run_input(state)
+        require_safe_evidence(state)
+    except GuardrailViolation:
+        return {"verification_status": "verification_error",
+                **workflow.terminal("policy_blocked", "Content rejected by runtime guardrail.")}
     log = get_logger("verify_node")
     t_start = time.time()
     iteration = state.get("iterations", 0)
@@ -1899,6 +1923,8 @@ def reflect_node(state: AgentState) -> dict:
     """
     if not workflow.verification_eligible(state):
         return workflow.terminal("execution_failed", "Reflection requires accepted current verification.")
+    require_safe_run_input(state)
+    require_safe_evidence(state)
     log = get_logger("reflect_node")
     t_start = time.time()
 
@@ -2553,6 +2579,11 @@ def html_revise_node(state: AgentState) -> dict:
         return workflow.terminal("execution_failed", "Gate 1 approval origin is invalid for this runtime.")
     if not initial_equivalence_valid(state):
         return workflow.terminal("rendering_failed", "Initial HTML structure is stale or invalid.")
+    try:
+        require_safe_run_input(state)
+        require_safe_evidence(state)
+    except GuardrailViolation:
+        return workflow.terminal("policy_blocked", "Content rejected by runtime guardrail.")
     t0 = time.time()
     log = get_logger("html_revise")
     original_body = state.get("article_body_html") or ""

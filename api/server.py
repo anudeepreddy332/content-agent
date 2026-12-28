@@ -37,7 +37,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Depends, Header, HTTPException
-from fastapi.responses import StreamingResponse, FileResponse, Response
+from fastapi.responses import StreamingResponse, FileResponse, Response, JSONResponse
+from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -50,6 +51,7 @@ from langgraph.types import Command
 from langgraph.checkpoint.sqlite import SqliteSaver
 
 from agent.graph import build_graph
+from agent.runtime_guardrails import GuardrailViolation, require_safe_input
 from agent.reviewer_identity import (
     approval_origin_valid,
     InvalidReviewerCredential,
@@ -400,6 +402,13 @@ class Feedback(BaseModel):
     feedback: str = Field(min_length=1)
 
 
+def _guard_request(boundary: str, value) -> None:
+    try:
+        require_safe_input(boundary, value)
+    except GuardrailViolation as exc:
+        raise HTTPException(422, {"code": exc.reason, "message": str(exc)}) from None
+
+
 def _seed_initial_state(body: CreateRun, *, slug: str, run_id: str) -> dict:
     return _build_initial_state(
         body.topic,
@@ -427,6 +436,13 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="content-agent HITL API", lifespan=lifespan)
+
+
+@app.exception_handler(RequestValidationError)
+async def safe_request_validation_error(request, exc):
+    # Pydantic's default error payload echoes rejected input values. Never send
+    # such values back in errors for these public-facing authenticated routes.
+    return JSONResponse(status_code=422, content={"detail": "Request validation failed."})
 
 REVIEWER_SECURITY_HEADERS = {
     "Content-Security-Policy": REVIEWER_APP_CSP,
@@ -456,9 +472,10 @@ def health():
 @app.post("/runs", status_code=202, dependencies=[Depends(require_auth)])
 def create_run(body: CreateRun):
     import uuid
+    _guard_request("api_submission", body.model_dump())
     slug = _make_slug(body.topic)
     if not slug:
-        raise HTTPException(422, f"topic {body.topic!r} produces an empty slug")
+        raise HTTPException(422, "Topic produces an empty slug")
     run_id = str(uuid.uuid4())
     initial_state = _seed_initial_state(body, slug=slug, run_id=run_id)
     with LOCK:
@@ -497,6 +514,7 @@ def get_run(run_id: str):
 
 
 def _resume(run_id: str, resume_value: dict, reviewer_id: str, review_id: str):
+    _guard_request("api_review", resume_value)
     with LOCK:
         binding = _reserve_review(run_id, review_id)
     _submit(run_id, Command(resume={**resume_value, "review_id": binding["review_id"]}),
@@ -526,9 +544,10 @@ def feedback(run_id: str, body: Feedback, reviewer_id: str = Depends(require_rev
 @app.post("/ui/runs", status_code=202, dependencies=[Depends(require_auth)])
 def ui_create_run(body: CreateRun):
     import uuid
+    _guard_request("api_submission", body.model_dump())
     slug = _make_slug(body.topic)
     if not slug:
-        raise HTTPException(422, f"topic {body.topic!r} produces an empty slug")
+        raise HTTPException(422, "Topic produces an empty slug")
     run_id = str(uuid.uuid4())
     initial_state = _seed_initial_state(body, slug=slug, run_id=run_id)
     with LOCK:
@@ -540,6 +559,7 @@ def ui_create_run(body: CreateRun):
 
 
 def _resume_stream(run_id: str, resume_value: dict, reviewer_id: str, review_id: str):
+    _guard_request("api_review", resume_value)
     with LOCK:
         binding = _reserve_review(run_id, review_id)
     _submit_stream(run_id, Command(resume={**resume_value, "review_id": binding["review_id"]}),

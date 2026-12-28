@@ -13,6 +13,7 @@ import re
 from config import COST_GATE_USD, REFLECTION_THRESHOLD
 from agent.claim_inventory import ANCHOR_AMBIGUOUS
 from agent.reviewer_identity import approval_origin_valid
+from agent.runtime_guardrails import GuardrailViolation, require_safe_input
 
 QUALITY_ATTEMPTS = 2
 CONTENT_FEEDBACK_LIMIT = 2
@@ -343,6 +344,10 @@ def layout_step(state, *, run):
 
 
 def content_feedback(state, note):
+    try:
+        require_safe_input("content_feedback", note)
+    except GuardrailViolation:
+        return terminal("policy_blocked", "Reviewer feedback rejected by runtime guardrail.")
     if state.get("content_feedback_count", 0) >= CONTENT_FEEDBACK_LIMIT:
         return terminal("content_revision_limit")
     return {**start_episode(state), "content_feedback_count": state.get("content_feedback_count", 0) + 1,
@@ -350,6 +355,10 @@ def content_feedback(state, note):
 
 
 def layout_feedback(state, note):
+    try:
+        require_safe_input("layout_feedback", note)
+    except GuardrailViolation:
+        return terminal("policy_blocked", "Reviewer feedback rejected by runtime guardrail.")
     if state.get("html_revision_attempts", 0) >= LAYOUT_REVISION_LIMIT:
         return terminal("layout_revision_limit")
     return {"html_review_status": "changes", "html_feedback": note,
