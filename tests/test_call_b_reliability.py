@@ -11,15 +11,17 @@ import agent.nodes as nodes
 from agent.claim_inventory import (
     ANCHOR_AMBIGUOUS, build_claim_inventory, compute_claim_id, inventory_critical_failures,
 )
-from agent.semantic_analyzer.provider import CALL_B_MAX_TOKENS, analyze_semantic_evidence
+from agent.semantic_analyzer.provider import (
+    CALL_B_MAX_TOKENS, analyze_semantic_evidence,
+)
 from agent.semantic_trace import empty_trace, record_semantic_analyzer
 from tests.conftest import FakeLLMClient, fake_response, openai_error
 
 
-def _large_case():
+def _large_case(count=50):
     # Independent propositions and exact, unique source sentences. Successful JSON
     # parsing alone is insufficient: the status engine must bind every quote.
-    sentences = [f"Method {i} requires condition {i} for operation." for i in range(50)]
+    sentences = [f"Method {i} requires condition {i} for operation." for i in range(count)]
     draft = "\n".join(sentences)
     claims = [
         {"claim_id": f"claim-{i:03d}", "claim_text": sentence,
@@ -78,7 +80,7 @@ def test_historical_empty_response_retains_observable_metadata_without_reasoning
     saved = trace["iterations"][0]["semantic_analyzer"]
     assert saved["termination"] == "unknown" and saved["finish_reason"] is None
     assert saved["response_length"] == 0 and saved["parser_status"] == "failed"
-    assert saved["request"]["max_tokens"] == CALL_B_MAX_TOKENS == 8_000
+    assert saved["request"]["max_tokens"] == CALL_B_MAX_TOKENS == 16_000
     assert "private reasoning" not in json.dumps(saved)
 
 
@@ -220,6 +222,7 @@ def test_verify_failure_cannot_reflect_or_reuse_stale_acceptance(base_state, mon
                   "materiality_rationale": "Central proposition", "satisfies_req_ids": [],
                   "specificity": "substantive", "requires_citation": True}]
     client = FakeLLMClient(responses=[fake_response(json.dumps(inventory)),
+                                      _response("", finish="length", reasoning=2_000),
                                       _response("", finish="length", reasoning=2_000)])
     monkeypatch.setattr(nodes, "_get_client", lambda: client)
     state = {**base_state, "draft_markdown": draft, "iterations": 1,
@@ -229,14 +232,15 @@ def test_verify_failure_cannot_reflect_or_reuse_stale_acceptance(base_state, mon
                                        "parse_status": "ok"}}
     result = nodes.verify_node(state)
     merged = {**state, **result}
-    assert result["verification_status"] == "parse_failed"
+    assert result["verification_status"] == "verification_error"
     assert result["grounding_report"] == [] and result["grounding_score"] == 0.0
     assert result["semantic_trace"]["iterations"][0]["semantic_analyzer"]["termination"] == "provider_length"
     assert nodes.route_after_verify(merged) != "reflect"
     from agent import workflow
     assert not workflow.gate1_eligible(merged)
-    assert workflow.verification_failure(merged)["terminal_status"] == "execution_failed"
-    assert client.calls == 2
+    assert merged["terminal_status"] == "execution_failed"
+    assert "output budget exhausted" in merged["terminal_message"]
+    assert client.calls == 3
 
 
 def test_incomplete_call_b_roster_has_no_partial_grounding_score(base_state, monkeypatch):
