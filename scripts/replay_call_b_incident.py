@@ -36,16 +36,25 @@ def _copy_sqlite(source: Path, destination: Path) -> None:
         shutil.copyfile(wal, destination.with_name(destination.name + "-wal"))
 
 
-def reconstruct(run_path: Path, checkpoint_path: Path, journal_path: Path, iteration: int):
+def write_private_result(path: Path, payload: dict) -> None:
+    """Opt-in local evidence only, privacy-checked and never overwrite."""
+    require_safe_output("isolated_stage_result", payload)
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as out:
+        json.dump(payload, out, indent=2, ensure_ascii=False)
+
+
+def reconstruct(run_path: Path, checkpoint_path: Path, journal_path: Path, iteration: int, *, completed_quality_audit: bool = False):
     run = json.loads(run_path.read_text())
     run_id = run["run_id"]
     slot, = [x for x in run["semantic_trace_v1"]["iterations"] if x["iteration"] == iteration]
     diagnostic = slot["semantic_analyzer"]
     request_id = diagnostic["request_id"]
-    if (diagnostic["finish_reason"] != "length"
-            or diagnostic["failure_detail"] != "provider_length"
-            or request_id != f"{run_id}:{iteration}:verify"):
-        raise ValueError("not an incident length-exhaustion request")
+    expected_finish = "stop" if completed_quality_audit else "length"
+    if (diagnostic["finish_reason"] != expected_finish
+            or request_id != f"{run_id}:{iteration}:verify"
+            or (completed_quality_audit and diagnostic["success"] is not True)
+            or (not completed_quality_audit and diagnostic["failure_detail"] != "provider_length")):
+        raise ValueError("incident response does not match selected replay mode")
     inventory = slot["claim_inventory"]
     if inventory_critical_failures(inventory):
         raise ValueError("invalid original claim inventory")
@@ -65,7 +74,7 @@ def reconstruct(run_path: Path, checkpoint_path: Path, journal_path: Path, itera
                 "SELECT * FROM call_b_requests WHERE run_id=? AND kind='initial' AND verify_key=?",
                 (run_id, request_id),
             ).fetchone()
-            if original is None or original["finish_reason"] != "length":
+            if original is None or original["finish_reason"] != expected_finish:
                 raise ValueError("original journal response not found")
             if (sha256_utf8(draft) != original["draft_sha256"]
                     or digest(roster) != original["roster_sha256"]):
@@ -94,12 +103,16 @@ def main() -> int:
     parser.add_argument("--checkpoints", required=True, type=Path)
     parser.add_argument("--journal", required=True, type=Path)
     parser.add_argument("--iteration", required=True, type=int)
+    parser.add_argument("--completed-quality-audit", action="store_true",
+                        help="Replay a completed original Call B for quality audit, not length recovery")
+    parser.add_argument("--result-json", type=Path, help="Private, new local audit artifact (paid only)")
     parser.add_argument("--execute-paid", action="store_true",
                         help="One real Call B, only after separate owner authorization")
     args = parser.parse_args()
     try:
         run_id, original, draft, roster, state, manifest_count, raw_count = reconstruct(
             args.run_json, args.checkpoints, args.journal, args.iteration,
+            completed_quality_audit=args.completed_quality_audit,
         )
         budget = call_b_output_budget(len(roster))
         prompt_tokens = original["usage"]["prompt_tokens"]
@@ -117,6 +130,10 @@ def main() -> int:
         if (os.getenv("PUBLISH_TARGET", "") or os.getenv("GIT_PUSH_ENABLED", "").lower() != "false"
                 or os.getenv("LANGSMITH_TRACING", "").lower() not in ("0", "false")):
             raise ValueError("require explicit no-publish and tracing-off environment")
+        if args.completed_quality_audit and args.result_json is None:
+            raise ValueError("completed-quality audit requires a new private result path")
+        if args.result_json is not None and args.result_json.exists():
+            raise ValueError("result path already exists")
         if DEEPSEEK_MODEL != original["returned_model"]:
             raise ValueError("configured model differs from original workload")
         from agent.nodes import _get_client, _make_semantic_llm_transport, _journal_usage
@@ -132,11 +149,23 @@ def main() -> int:
             "provider_length": result.failure_detail == "provider_length",
             "finish_reason": result.finish_reason if result.finish_reason in ("stop", "length") else None,
             "parser_status": result.parser_status,
+            "status_counts": {status: sum(row.get("status") == status for row in result.grounding_report)
+                              for status in ("verified", "weak", "unverified")},
+            "blocker_counts": {kind: sum(b.get("kind") == kind for row in result.grounding_report
+                                         for b in row.get("blockers", []))
+                               for kind in ("contradiction", "limitation")},
             "claim_count": len(roster), "grounding_rows": len(result.grounding_report),
             "completion_tokens": (result.usage or {}).get("completion_tokens"),
             "total_tokens": tokens, "estimated_cost_usd": cost,
             "max_tokens": budget, "latency_ms": result.latency_ms,
         }, sort_keys=True))
+        if args.result_json is not None and result.success:
+            write_private_result(args.result_json, {
+                "run_id": run_id, "iteration": args.iteration,
+                "grounding_report": result.grounding_report,
+                "usage": result.usage, "finish_reason": result.finish_reason,
+                "max_tokens": budget, "estimated_cost_usd": cost,
+            })
         # Isolated Call B contract result only; not quality or publication approval.
         return 0 if result.success and len(result.grounding_report) == len(roster) else 1
     except Exception as exc:
