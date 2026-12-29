@@ -57,11 +57,17 @@ LEGACY_OFFSET_REQUEST_HASHES = {
     "P7": "c3459b946a3a46a819010851c2cb25c5b4941a7e23002f1c75bd626bd213cac6",
     "P1": "bdf8a520444a8cdf7d5227ec57c2d3dbcc66b9dc6e25ac04493b4b664c5b7dca",
 }
-# Quote-binding contract with production model deepseek-flash (owner-v2 re-freeze).
+# Historical quote-binding contract with production model deepseek-flash (owner-v2 re-freeze).
 QUOTE_BINDING_REQUEST_HASHES = {
     "P6": "46651b5121073f5c5400db11a6dec5b75e7ed749492cabeeb8a4d6e64c5606d6",
     "P7": "e6abc15dfd5154c1f795b7d6139b41237b90fa881cd89f266655c4af8244b7da",
     "P1": "ffcb858435ccaabc5af705efb99f3c281a537f57bc2b6530ef2699cea4d06be9",
+}
+# Current prompt identity after second incident: no previous authorization carries over.
+INCIDENT_REVISED_REQUEST_HASHES = {
+    "P6": "8823c231c5fba4c04b83331c438dd06cc90902d393c50c535a2e371765ebca0d",
+    "P7": "33033f722a287ef2c013afc2d8d3ca3e4b03fee677af9852a6fafddb37501d87",
+    "P1": "974337ef11657c0afad8c462928783716dc47983c8cd1c42e1792e48e420d81e",
 }
 # Historical PASS run 712c564531e2 (deepseek-v4-flash request) request hashes:
 HISTORICAL_V4_FLASH_QUOTE_BINDING_REQUEST_HASHES = {
@@ -1268,8 +1274,9 @@ def test_new_experiment_requires_fresh_authorization(experiment_root: Path, monk
 
 def test_p6_p7_p1_request_hashes_match_quote_binding_contract():
     identities = build_request_identities()
-    for case_id, expected in QUOTE_BINDING_REQUEST_HASHES.items():
+    for case_id, expected in INCIDENT_REVISED_REQUEST_HASHES.items():
         assert identities[case_id]["request_body_sha256"] == expected
+        assert expected != QUOTE_BINDING_REQUEST_HASHES[case_id]
 
 
 def test_legacy_offset_request_hashes_preserved_for_historical_experiments():
