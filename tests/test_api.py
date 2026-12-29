@@ -174,10 +174,12 @@ def test_poll_graph_crash_writes_upstream_failed_telemetry(tmp_path, monkeypatch
 
     status = client.get(f"/runs/{run_id}", headers=H).json()
     assert status["status"] == "execution_failed"
-    assert status["error"] == "injected poll failure"
+    assert status["error"] == "RuntimeError"
+    assert "injected poll failure" not in json.dumps(status)
     telemetry = json.loads((Path("outputs/runs") / f"{run_id}.json").read_text())
     assert telemetry["verification_status"] == "upstream_failed"
-    assert telemetry["error_log"] == ["pipeline crash: injected poll failure"]
+    assert telemetry["error_log"] == ["pipeline crash: RuntimeError"]
+    assert "injected poll failure" not in json.dumps(telemetry)
 
 
 def test_html_revise_discards_content_change(base_state, monkeypatch):

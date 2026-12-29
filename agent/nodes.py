@@ -21,6 +21,10 @@ from pathlib import Path
 from openai import OpenAI, RateLimitError, APIConnectionError, APITimeoutError, InternalServerError
 from dotenv import load_dotenv
 from agent import workflow
+from agent.runtime_guardrails import (
+    GuardrailViolation, require_safe_run_input, require_safe_evidence, screen_evidence,
+    require_safe_output, require_safe_provider_response, safe_exception,
+)
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 load_dotenv()
 
@@ -137,13 +141,6 @@ def _get_client() -> OpenAI:
         timeout=LLM_TIMEOUT_S,
         max_retries=0,  # tenacity owns retries; SDK-internal retries would stack (3x2=6 attempts)
     )
-    if is_tracing_enabled():
-        # wrap_openai patches .chat.completions.create() to emit a traced "llm" run
-        # per call with token usage attached — DeepSeek's API is OpenAI-compatible,
-        # so the same wrapper works against DEEPSEEK_BASE_URL. No-op import cost
-        # paid only when tracing is actually on.
-        from langsmith.wrappers import wrap_openai
-        return wrap_openai(client)
     return client
 
 
@@ -178,6 +175,7 @@ def _llm_call(client: OpenAI, **kwargs):
 
     Wait schedule: 2s → 4s → 8s (capped at 10s). Max total wait: ~14s.
     """
+    require_safe_output("provider_request", kwargs.get("messages"))
     response = client.chat.completions.create(**kwargs)
     if is_tracing_enabled() and response.usage is not None:
         _attach_usage_to_current_run(response.usage)
@@ -187,10 +185,7 @@ def _llm_call(client: OpenAI, **kwargs):
 def _attach_usage_to_current_run(usage) -> None:
     """Layer DeepSeek's actual per-token price (DEEPSEEK_INPUT_COST_PER_M /
     DEEPSEEK_OUTPUT_COST_PER_M) onto the current LangSmith run's usage_metadata.
-    wrap_openai already attaches token counts from response.usage, but LangSmith's
-    built-in price table has no entry for "deepseek-chat", so cost would otherwise
-    show as zero — this makes it match the cost this pipeline already tracks
-    internally (see _cost())."""
+    Capture numeric usage and estimated cost without wrapping the raw provider SDK."""
     from langsmith.run_helpers import get_current_run_tree
 
     run = get_current_run_tree()
@@ -412,6 +407,8 @@ def draft_node(state: AgentState) -> dict:
         - API timeout or rate limit: existing transport retries, then execution failure
         - Cost/episode allowance: enforced by the production graph draft wrapper
     """
+    require_safe_run_input(state)
+    require_safe_evidence(state)
     log = get_logger("draft_node")
     t_start = time.time()
     workflow.mark_draft_failure_phase("client_prompt_initialization")
@@ -541,6 +538,15 @@ def draft_node(state: AgentState) -> dict:
         extra_body={"thinking": {"type": "disabled"}},
     )
     workflow.mark_draft_failure_phase("provider_response_handling")
+    try:
+        require_safe_provider_response(response)
+    except GuardrailViolation:
+        return {
+            "draft_status": "invalid",
+            "total_tokens": state.get("total_tokens", 0) + _draft_total_tokens(response.usage)[0],
+            "total_cost_usd": state.get("total_cost_usd", 0) + _cost(response.usage),
+            **workflow.terminal("policy_blocked", "Provider output rejected by privacy guardrail."),
+        }
     diagnostic = new_output_diagnostic(
         stage="draft", iteration=state.get("iterations", 0) + 1,
         quality_episode=state.get("quality_episode"),
@@ -703,6 +709,11 @@ def retrieve_node(state: AgentState) -> dict:
 
     t_start = time.time()
 
+    try:
+        require_safe_run_input(state)
+        require_safe_output("retrieval_preview", state.get("draft_sections", {}).get("problem_framing"))
+    except GuardrailViolation:
+        return workflow.terminal("policy_blocked", "Input rejected by runtime guardrail.")
     topic = state["topic"]
 
     # Generate targeted search queries
@@ -720,6 +731,7 @@ def retrieve_node(state: AgentState) -> dict:
     # Web search - deduplicate by URL across all queries
     seen_urls = set()
     web_sources = []
+    excluded_count = 0
 
     # Declare before the first loop so Tavily errors can be captured there too
     new_error_log = list(state.get("error_log", []))
@@ -729,12 +741,14 @@ def retrieve_node(state: AgentState) -> dict:
         try:
             results = web_search(query, max_results=5)
         except Exception as e:
-            new_error_log.append(f"[retrieve] Tavily error for query '{query[:50]}': {e}")
+            new_error_log.append(f"[retrieve] Tavily error: {safe_exception(e)}")
             log.warning("retrieve.tavily_error",
-                        run_id=state["run_id"], query=query, error=str(e))
+                        run_id=state["run_id"], error=safe_exception(e))
             continue
 
-        for r in results:
+        safe_results = screen_evidence(results, kind="web")
+        excluded_count += len(results) - len(safe_results)
+        for r in safe_results:
             if r["url"] not in seen_urls:
                 seen_urls.add(r["url"])
                 web_sources.append(r)
@@ -773,13 +787,15 @@ def retrieve_node(state: AgentState) -> dict:
                 results = web_search(query, max_results=5, force_refresh=True)
             except Exception as e:
                 new_error_log.append(
-                    f"[retrieve] Tavily force_refresh error for query '{query[:50]}': {e}"
+                    f"[retrieve] Tavily force_refresh error: {safe_exception(e)}"
                 )
                 log.warning("retrieve.tavily_refresh_error",
-                            run_id=state["run_id"], query=query, error=str(e))
+                            run_id=state["run_id"], error=safe_exception(e))
                 continue
 
-            for r in results:
+            safe_results = screen_evidence(results, kind="web")
+            excluded_count += len(results) - len(safe_results)
+            for r in safe_results:
                 if r["url"] not in seen_urls:
                     seen_urls.add(r["url"])
                     web_sources.append(r)
@@ -797,10 +813,19 @@ def retrieve_node(state: AgentState) -> dict:
     # KB query — use topic + first 100 chars of problem_framing for richer context
     problem_framing_preview = state.get("draft_sections", {}).get("problem_framing", "")[:100]
     kb_query = f"{topic} {problem_framing_preview}".strip()
+    require_safe_output("kb_query", kb_query)
     from agent.kb_backend import retrieve_kb
 
     qualified = retrieve_kb(kb_query, n_seeds=5)
-    kb_results = qualified["kb_results"]
+    kb_results = screen_evidence(qualified["kb_results"], kind="kb")
+    excluded_count += len(qualified["kb_results"]) - len(kb_results)
+    # Recheck the actual combined sequence after deduplication/ranking, before
+    # evidence IDs or graph state are assigned. Accepted objects stay untouched.
+    combined = screen_evidence(web_sources + kb_results, kind="final")
+    keep = {id(row) for row in combined}
+    excluded_count += len(web_sources) + len(kb_results) - len(combined)
+    web_sources = [row for row in web_sources if id(row) in keep]
+    kb_results = [row for row in kb_results if id(row) in keep]
 
     latency = int((time.time() - t_start) * 1000)
     existing_latency = state.get("latency_ms", {})
@@ -813,6 +838,7 @@ def retrieve_node(state: AgentState) -> dict:
         run_id=state["run_id"],
         web_sources=len(web_sources),
         kb_results=len(kb_results),
+        guardrail_excluded_count=excluded_count,
         kb_backend=qualified.get("kb_backend"),
         collection_name=qualified.get("collection_name"),
         qdrant_reads=qualified.get("qdrant_reads", 0),
@@ -825,6 +851,8 @@ def retrieve_node(state: AgentState) -> dict:
         "kb_results": kb_results,
         "latency_ms": existing_latency,
         "error_log": new_error_log,
+        **(workflow.terminal("terminal_quality_exhausted")
+           if excluded_count and not web_sources and not kb_results else {}),
     }
 
 
@@ -920,9 +948,9 @@ def _capture_remote_main_sha() -> str | None:
             timeout=30,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise RuntimeError(f"could not read remote main: {exc}") from exc
+        raise RuntimeError(f"could not read remote main: {safe_exception(exc)}") from exc
     if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or "git ls-remote failed")
+        raise RuntimeError("git ls-remote failed")
 
     line = (proc.stdout or "").splitlines()[0] if proc.stdout else ""
     parts = line.split()
@@ -1231,6 +1259,13 @@ def verify_node(state: AgentState) -> dict:
     Claim inventory completeness (recall vs everything the draft truly says)
     remains ``CLAIM_COMPLETENESS`` (``unknown``) until separately calibrated.
     """
+    try:
+        require_safe_run_input(state)
+        require_safe_evidence(state)
+        require_safe_output("verification_state", state.get("draft_markdown"), state.get("draft_sections"))
+    except GuardrailViolation:
+        return {"verification_status": "verification_error",
+                **workflow.terminal("policy_blocked", "Content rejected by runtime guardrail.")}
     log = get_logger("verify_node")
     t_start = time.time()
     iteration = state.get("iterations", 0)
@@ -1295,7 +1330,7 @@ def verify_node(state: AgentState) -> dict:
             extra_body={"thinking": {"type": "disabled"}},
         )
     except (RateLimitError, APIConnectionError, APITimeoutError, InternalServerError) as exc:
-        log.error("verify.inventory_transport_failed", run_id=state["run_id"], error=str(exc))
+        log.error("verify.inventory_transport_failed", run_id=state["run_id"], error=safe_exception(exc))
         latency = int((time.time() - t_start) * 1000)
         trace = copy_trace(state)
         record_verify(
@@ -1310,7 +1345,7 @@ def verify_node(state: AgentState) -> dict:
             kb_results=state.get("kb_results") or [],
             raw_response=None,
             parser_status="verification_error",
-            parse_error=str(exc),
+            parse_error=safe_exception(exc),
             pre_dedup_rows=[],
             dropped_rows=[],
             post_dedup_rows=[],
@@ -1333,6 +1368,15 @@ def verify_node(state: AgentState) -> dict:
             "semantic_trace": trace,
         }
 
+    try:
+        require_safe_provider_response(claim_response)
+    except GuardrailViolation:
+        return {
+            "verification_status": "verification_error",
+            "total_tokens": state.get("total_tokens", 0) + claim_response.usage.total_tokens,
+            "total_cost_usd": state.get("total_cost_usd", 0) + _cost(claim_response.usage),
+            **workflow.terminal("policy_blocked", "Provider output rejected by privacy guardrail."),
+        }
     diagnostic = new_output_diagnostic(
         stage="claim_inventory", iteration=iteration,
         quality_episode=state.get("quality_episode"),
@@ -1351,11 +1395,10 @@ def verify_node(state: AgentState) -> dict:
     except (json.JSONDecodeError, ValueError, ValidationError) as exc:
         finish_output_diagnostic(diagnostic, raw, exc)
         record_output_diagnostic(trace, iteration=iteration, diagnostic=diagnostic)
-        log.error("verify.inventory_parse_failed", run_id=state["run_id"], error=str(exc),
-                  raw_preview=raw[:300])
+        log.error("verify.inventory_parse_failed", run_id=state["run_id"], error=safe_exception(exc))
         verification_status = "parse_failed"
         parser_status = "parse_failed"
-        parse_error = str(exc)
+        parse_error = safe_exception(exc)
         latency = int((time.time() - t_start) * 1000)
         record_verify(
             trace,
@@ -1572,7 +1615,10 @@ def verify_node(state: AgentState) -> dict:
         analyzer_result = _analyze("initial")
         initial_row = call_b_journal.lookup(state["run_id"], "initial", request_id)
         if initial_row is None or initial_row["usage_status"] != "known":
-            return _journal_recovery_update(state, request_id)
+            recovered = _journal_recovery_update(state, request_id)
+            if analyzer_result.failure_kind == "privacy_blocked":
+                recovered.update(workflow.terminal("policy_blocked", "Provider output rejected by privacy guardrail."))
+            return recovered
         total_new_tokens += initial_row["total_tokens"]
         run_cost += initial_row["estimated_cost_usd"]
         observed_ids = [row["claim_id"] for row in analyzer_result.quote_observations]
@@ -1619,7 +1665,10 @@ def verify_node(state: AgentState) -> dict:
             analyzer_result = _analyze("retry")
             retry_row = call_b_journal.lookup(state["run_id"], "retry")
             if retry_row is None or retry_row["usage_status"] != "known":
-                return _journal_recovery_update(state, request_id)
+                recovered = _journal_recovery_update(state, request_id)
+                if analyzer_result.failure_kind == "privacy_blocked":
+                    recovered.update(workflow.terminal("policy_blocked", "Provider output rejected by privacy guardrail."))
+                return recovered
             total_new_tokens += retry_row["total_tokens"]
             run_cost += retry_row["estimated_cost_usd"]
             trace["call_b_observation_attempts"].append({
@@ -1654,6 +1703,13 @@ def verify_node(state: AgentState) -> dict:
         request_id + ":call_a", request_id + ":initial",
         *([request_id + ":retry"] if retried_observation else []),
     })
+    if analyzer_result.failure_kind == "privacy_blocked":
+        return {"verification_status": "verification_error", "grounding_report": [],
+                "grounding_score": 0.0, "claim_inventory": None,
+                "call_b_accounted_requests": accounted_requests,
+                "total_tokens": state.get("total_tokens", 0) + total_new_tokens,
+                "total_cost_usd": state.get("total_cost_usd", 0) + run_cost,
+                **workflow.terminal("policy_blocked", "Provider output rejected by privacy guardrail.")}
     if analyzer_result.adjudication is not None:
         engine_status_by_claim = dict(analyzer_result.adjudication.semantic_status_by_claim)
 
@@ -1899,6 +1955,8 @@ def reflect_node(state: AgentState) -> dict:
     """
     if not workflow.verification_eligible(state):
         return workflow.terminal("execution_failed", "Reflection requires accepted current verification.")
+    require_safe_run_input(state)
+    require_safe_evidence(state)
     log = get_logger("reflect_node")
     t_start = time.time()
 
@@ -1951,6 +2009,14 @@ def reflect_node(state: AgentState) -> dict:
         temperature=0.1,
         max_tokens=500,
     )
+    try:
+        require_safe_provider_response(response)
+    except GuardrailViolation:
+        return {
+            "total_tokens": state.get("total_tokens", 0) + response.usage.total_tokens,
+            "total_cost_usd": state.get("total_cost_usd", 0) + _cost(response.usage),
+            **workflow.terminal("policy_blocked", "Provider output rejected by privacy guardrail."),
+        }
     diagnostic = new_output_diagnostic(
         stage="reflection", iteration=state.get("iterations", 0),
         quality_episode=state.get("quality_episode"),
@@ -1989,9 +2055,9 @@ def reflect_node(state: AgentState) -> dict:
         )
     except (json.JSONDecodeError, ValueError) as e:
         parse_error = e
-        log.error("reflect.parse_failed", run_id=state["run_id"], error=str(e))
+        log.error("reflect.parse_failed", run_id=state["run_id"], error=safe_exception(e))
         reflection_score = 7
-        reflection_notes = f"Parse error: {e}"
+        reflection_notes = f"Parse error: {safe_exception(e)}"
         reflection_provenance = _reflection_provenance(
             origin="fallback",
             reason="parse_failed",
@@ -2040,6 +2106,11 @@ def hitl_node(state: AgentState) -> dict:
     Interactive HITL gate. Displays draft + grounding report + reflection.
     User inputs: a (approve), r (reject), f (feedback -> types it).
     """
+    try:
+        require_safe_output("hitl_node", state)
+    except GuardrailViolation:
+        return workflow.terminal("policy_blocked", "Content rejected by privacy guardrail.")
+
     if not workflow.gate1_eligible(state):
         return {"hitl_status": "rejected", **workflow.terminal("execution_failed", "Gate 1 eligibility failed.")}
     try:
@@ -2047,7 +2118,7 @@ def hitl_node(state: AgentState) -> dict:
         review_error = None
     except (EvidenceSignoffError, KeyError, TypeError) as exc:
         material_review = None
-        review_error = str(exc)
+        review_error = str(exc) if isinstance(exc, EvidenceSignoffError) else safe_exception(exc)
     if os.environ.get("HITL_AUTO_APPROVE") == "1":
         reviewer_id = test_auto_reviewer_id()
         if reviewer_id is None:
@@ -2289,7 +2360,7 @@ def _approve_html_update(state: AgentState) -> dict:
         except Exception as exc:
             # The human approval remains a truthful review decision, but git_node
             # will refuse to mutate the site without this approval-time parent.
-            errors.append(f"[hitl_html] remote parent capture failed: {exc}")
+            errors.append(f"[hitl_html] remote parent capture failed: {safe_exception(exc)}")
 
     payload = {
         "html_review_status": "approved",
@@ -2313,6 +2384,11 @@ def hitl_html_node(state: AgentState) -> dict:
     Content stays frozen; layout feedback cannot re-enter the content quality episode.
     No LLM calls, so interrupt() re-execution on resume is free. Fail-safe default is REJECT.
     """
+    try:
+        require_safe_output("hitl_html_node", state)
+    except GuardrailViolation:
+        return workflow.terminal("policy_blocked", "Content rejected by privacy guardrail.")
+
     if state.get("terminal_status"):
         return {}
     if workflow.resource_stopped(state):
@@ -2430,6 +2506,11 @@ def _article_shell_fields(state: AgentState) -> dict:
 
 
 def html_gen_node(state: AgentState) -> dict:
+    try:
+        require_safe_output("html_gen_node", state)
+    except GuardrailViolation:
+        return workflow.terminal("policy_blocked", "Content rejected by privacy guardrail.")
+
     if not approval_origin_valid(state, 1) or not receipt_valid(state):
         return workflow.terminal("execution_failed", "Gate 1 approval origin is invalid for this runtime.")
     log = get_logger("html_gen_node")
@@ -2502,11 +2583,14 @@ def html_gen_node(state: AgentState) -> dict:
             takeaways=takeaways,
             citations_html=citations_html,
         )
+        require_safe_output("rendered_article", article.html, article.body_html)
         equivalence_receipt = initial_equivalence_receipt(state, article.body_html)
+    except GuardrailViolation:
+        return workflow.terminal("policy_blocked", "Rendered content rejected by privacy guardrail.")
     except PolicyError as exc:
         existing_latency["html_gen"] = int((time.time() - t_start) * 1000)
         error_log.append(f"[html_gen] policy failure: {exc}")
-        log.error("html_gen.policy_failed", run_id=run_id, error=str(exc))
+        log.error("html_gen.policy_failed", run_id=run_id, error=safe_exception(exc))
         if exc.diagnostic is not None:
             policy_diagnostics.append({"stage": "html_gen", **exc.diagnostic})
         return {
@@ -2553,6 +2637,11 @@ def html_revise_node(state: AgentState) -> dict:
         return workflow.terminal("execution_failed", "Gate 1 approval origin is invalid for this runtime.")
     if not initial_equivalence_valid(state):
         return workflow.terminal("rendering_failed", "Initial HTML structure is stale or invalid.")
+    try:
+        require_safe_run_input(state)
+        require_safe_evidence(state)
+    except GuardrailViolation:
+        return workflow.terminal("policy_blocked", "Content rejected by runtime guardrail.")
     t0 = time.time()
     log = get_logger("html_revise")
     original_body = state.get("article_body_html") or ""
@@ -2576,7 +2665,6 @@ def html_revise_node(state: AgentState) -> dict:
                      messages=[{"role": "system", "content": system},
                                {"role": "user", "content": user}],
                      temperature=0)
-    raw_revised = re.sub(r"^```(?:html)?\s*|\s*```$", "", resp.choices[0].message.content.strip()).strip()
     usage = resp.usage
     cost = round(usage.prompt_tokens / 1_000_000 * DEEPSEEK_INPUT_COST_PER_M
                  + usage.completion_tokens / 1_000_000 * DEEPSEEK_OUTPUT_COST_PER_M, 6)
@@ -2591,6 +2679,12 @@ def html_revise_node(state: AgentState) -> dict:
         "latency_ms": lat,
         "policy_diagnostics": policy_diagnostics,
     }
+    try:
+        require_safe_provider_response(resp)
+    except GuardrailViolation:
+        return {**{k: v for k, v in base_out.items() if k not in ("approved_html_sha256", "html_feedback")},
+                **workflow.terminal("policy_blocked", "Provider output rejected by privacy guardrail.")}
+    raw_revised = re.sub(r"^```(?:html)?\s*|\s*```$", "", resp.choices[0].message.content.strip()).strip()
     try:
         original_key = initial_visible_key(original_body)
         if initial_visible_key(raw_revised) != original_key:
@@ -2736,6 +2830,13 @@ def git_node(state: AgentState) -> dict:
     Every git operation is wrapped in try/except. Failure does NOT crash the
     pipeline — the article HTML is already saved in outputs/articles/.
     """
+    if state.get("terminal_status") == "policy_blocked":
+        return workflow.terminal("policy_blocked")
+    try:
+        require_safe_output("git_node", state)
+    except GuardrailViolation:
+        return workflow.terminal("policy_blocked", "Content rejected by privacy guardrail.")
+
     import git
     from git.exc import GitCommandError
     from config import THEMACHINIST_REPO_PATH
@@ -2774,7 +2875,7 @@ def git_node(state: AgentState) -> dict:
             if hashlib.sha256(archived).hexdigest() != current_sha or archived != html_content.encode("utf-8"):
                 return _fail("archive bytes do not match approved HTML")
         except Exception as exc:
-            return _fail(f"archive write failed: {exc}")
+            return _fail(f"archive write failed: {safe_exception(exc)}")
         return None
 
     if (not approval_origin_valid(state, 1) or not approval_origin_valid(state, 2)
@@ -2934,13 +3035,13 @@ def git_node(state: AgentState) -> dict:
 
     except GitCommandError as e:
         git_status = "failed"
-        log.error("git.command_error", run_id=state["run_id"], error=str(e))
-        error_log.append(f"[git_node] Git command failed: {e}")
+        log.error("git.command_error", run_id=state["run_id"], error=safe_exception(e))
+        error_log.append(f"[git_node] Git command failed: {safe_exception(e)}")
 
     except Exception as e:
         git_status = "failed"
-        log.error("git.unexpected_error", run_id=state["run_id"], error=str(e))
-        error_log.append(f"[git_node] Unexpected error: {e}")
+        log.error("git.unexpected_error", run_id=state["run_id"], error=safe_exception(e))
+        error_log.append(f"[git_node] Unexpected error: {safe_exception(e)}")
 
     finally:
         # Restore original branch if we have a repo reference
@@ -3257,6 +3358,10 @@ def _hitl_traced(state: AgentState, payload: dict) -> dict:
 
 def hitl_approve_update(state: AgentState, signoff_submission: dict | None = None,
                         *, submitted_review_id: str | None = None) -> dict:
+    try:
+        require_safe_output("gate1_signoff", state, signoff_submission)
+    except GuardrailViolation:
+        return workflow.terminal("policy_blocked", "Content rejected by privacy guardrail.")
     reviewer_id = current_reviewer_id(state.get("run_id"))
     origin = current_reviewer_origin(state.get("run_id"))
     trusted_review_id = current_review_id(state.get("run_id"))

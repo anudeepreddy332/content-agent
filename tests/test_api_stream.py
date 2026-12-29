@@ -168,9 +168,11 @@ def test_stream_graph_crash_writes_upstream_failed_telemetry(tmp_path, monkeypat
 
     status = client.get(f"/runs/{run_id}", headers=H).json()
     assert status["status"] == "execution_failed"
-    assert status["error"] == "injected stream failure"
+    assert status["error"] == "RuntimeError"
+    assert "injected stream failure" not in json.dumps(status)
     telemetry = json.loads((tmp_path / "outputs" / "runs" / f"{run_id}.json").read_text())
     assert telemetry["verification_status"] == "upstream_failed"
-    assert telemetry["error_log"] == ["pipeline crash: injected stream failure"]
+    assert telemetry["error_log"] == ["pipeline crash: RuntimeError"]
+    assert "injected stream failure" not in json.dumps(telemetry)
     events = _drain(client, run_id)
     assert {event["event"] for event in events} >= {"error", "segment_end"}

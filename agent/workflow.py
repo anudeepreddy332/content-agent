@@ -13,6 +13,7 @@ import re
 from config import COST_GATE_USD, REFLECTION_THRESHOLD
 from agent.claim_inventory import ANCHOR_AMBIGUOUS
 from agent.reviewer_identity import approval_origin_valid
+from agent.runtime_guardrails import GuardrailViolation, require_safe_input
 
 QUALITY_ATTEMPTS = 2
 CONTENT_FEEDBACK_LIMIT = 2
@@ -245,6 +246,9 @@ def draft_step(state, *, run):
     response_token = _DRAFT_RESPONSE_DIAGNOSTIC.set(None)
     try:
         update = run(state)
+    except GuardrailViolation:
+        return {"quality_attempts": attempt, "iterations": ordinal, "draft_status": "invalid",
+                **terminal("policy_blocked")}
     except Exception as exc:
         return {"quality_attempts": attempt, "iterations": ordinal,
                 "draft_status": "invalid",
@@ -274,6 +278,8 @@ def verify_step(state, *, run):
         return terminal("execution_failed")
     try:
         update = run(state)
+    except GuardrailViolation:
+        return {"verification_status": "verification_error", **terminal("policy_blocked")}
     except Exception:
         return {"verification_status": "verification_error", **terminal("execution_failed")}
     update = {**update, "verification_identity": identity(state)}
@@ -288,13 +294,17 @@ def reflect_step(state, *, run):
         return terminal("execution_failed")
     try:
         update = run(state)
+    except GuardrailViolation:
+        return terminal("policy_blocked")
     except Exception as exc:
         return {"reflection_score": 0, "reflection_identity": identity(state),
                 "reflection_provenance": {"origin": "unavailable", "parse_status": "execution_failed",
                                           "provider_called": None, "reason": type(exc).__name__},
-                "error_log": [*state.get("error_log", []), f"reflect: {type(exc).__name__}: {exc}"],
+                "error_log": [*state.get("error_log", []), f"reflect: {type(exc).__name__}"],
                 **terminal("execution_failed", "Reflection execution failed.")}
     update = {**update, "reflection_identity": identity(state)}
+    if update.get("terminal_status") == "policy_blocked":
+        return update
     current = {**state, **update}
     provenance = current.get("reflection_provenance")
     score = current.get("reflection_score")
@@ -319,6 +329,8 @@ def html_step(state, *, run):
         update = run(state)
     except Exception:
         return terminal("rendering_failed")
+    if update.get("terminal_status") == "policy_blocked":
+        return update
     if resource_stopped({**state, **update}):
         update.update(terminal("resource_exhausted"))
     elif not update.get("html_output"):
@@ -331,6 +343,8 @@ def layout_step(state, *, run):
         return terminal("resource_exhausted")
     try:
         update = run(state)
+    except GuardrailViolation:
+        return terminal("policy_blocked")
     except Exception:
         # Accepted feedback already consumed an attempt; preserve the trusted
         # previous render, which can still be explicitly approved.
@@ -343,6 +357,10 @@ def layout_step(state, *, run):
 
 
 def content_feedback(state, note):
+    try:
+        require_safe_input("content_feedback", note)
+    except GuardrailViolation:
+        return terminal("policy_blocked", "Reviewer feedback rejected by runtime guardrail.")
     if state.get("content_feedback_count", 0) >= CONTENT_FEEDBACK_LIMIT:
         return terminal("content_revision_limit")
     return {**start_episode(state), "content_feedback_count": state.get("content_feedback_count", 0) + 1,
@@ -350,6 +368,10 @@ def content_feedback(state, note):
 
 
 def layout_feedback(state, note):
+    try:
+        require_safe_input("layout_feedback", note)
+    except GuardrailViolation:
+        return terminal("policy_blocked", "Reviewer feedback rejected by runtime guardrail.")
     if state.get("html_revision_attempts", 0) >= LAYOUT_REVISION_LIMIT:
         return terminal("layout_revision_limit")
     return {"html_review_status": "changes", "html_feedback": note,
