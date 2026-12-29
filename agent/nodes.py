@@ -3291,12 +3291,12 @@ def has_blocking_semantic_blockers(grounding_report: list | None) -> bool:
 
 _BLOCKER_REPAIR_GUIDANCE = {
     "contradiction": (
-        "The quoted evidence contradicts this claim. Correct or narrow the claim so "
-        "it no longer conflicts with the quoted evidence."
+        "Check the reported contradiction against the exact quote. Correct or narrow "
+        "an actual conflict; if the quote only lacks support, ground or narrow the claim."
     ),
     "limitation": (
-        "The quoted evidence states a limitation/qualifier this claim omits. Add the "
-        "omitted qualifier so the claim matches the evidence exactly."
+        "Check whether the exact quote establishes an omitted limitation/qualifier. "
+        "Add an actual qualifier; if support is incomplete instead, ground or narrow the claim."
     ),
 }
 
@@ -3334,7 +3334,7 @@ def _format_semantic_blocker_feedback(grounding_report: list | None) -> tuple[st
                 quote = (span.get("text") or "").strip()
                 if quote:
                     lines.append(
-                        f"  adverse evidence ({span.get('evidence_id') or 'unknown'}): \"{quote}\""
+                        f"  reported adverse evidence ({span.get('evidence_id') or 'unknown'}): \"{quote}\""
                     )
             guidance = _BLOCKER_REPAIR_GUIDANCE.get(blocker.get("kind"))
             if guidance:
