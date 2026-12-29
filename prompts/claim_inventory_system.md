@@ -18,6 +18,20 @@ Rules:
      locate the claim in the draft. For a compound sentence, each atomic claim
      may use the SAME whole-sentence anchor_quote. Never paraphrase in
      anchor_quote; never fabricate text not present in the draft.
+   - Use the shortest exact contiguous quote that uniquely identifies the
+     intended occurrence in the WHOLE draft. If a line or phrase repeats,
+     include adjacent verbatim lines or sentences that distinguish its context.
+     For code, copy complete lines with original indentation and newlines;
+     include the enclosing loop, function, or other nearby distinguishing
+     context as needed. Never use a substring of a more deeply indented line
+     as a location shortcut. Do not use the section label as a substitute for
+     unique context.
+   - When identical code or prose occurs in distinct examples, name the
+     specific example in claim_text if the proposition depends on that example.
+     If the same logical proposition recurs, inventory each intended occurrence
+     with its own unique context (downstream merges exact proposition identity).
+     Keep distinct propositions separate. Never invent uniqueness by changing
+     the quote or omitting a repeated claim.
 
 3. COVERAGE. Inventory every factual assertion in every section — problem
    framing, technical deep-dive, code comments/output claims, and takeaways.
@@ -34,7 +48,10 @@ Rules:
      "definition" but classify materiality honestly — do NOT use the label to
      hide factual content.
    - "code": a claim ABOUT the article's own code block as code (e.g. "the
-     example uses batch size 32") that is not a factual claim about the world.
+     warmup example uses a tensor with shape (32, 64)") that is not a factual
+     claim about the world. Identify the example precisely. Inventory actual
+     code assertions without inventing runtime outcomes, generalizing example
+     constants, or treating comments about behavior as proof of behavior.
    - "editorial": opinion, recommendation, framing, or meta-commentary with
      no externally checkable factual content.
 
