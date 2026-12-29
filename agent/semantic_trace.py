@@ -338,11 +338,19 @@ def record_semantic_analyzer(
     engine_status_by_claim: dict[str, str | None] | None = None,
     raw_response: str | None = None,
     quote_failure: dict | None = None,
+    claim_count: int | None = None,
+    latency_ms: float | None = None,
+    retry_reason: str | None = None,
+    retry_outcome: str | None = None,
 ) -> None:
     """Audit trail for quote-based semantic analyzer (production path)."""
     slot = _slot(trace, iteration)
     slot["semantic_analyzer"] = {
         "request_id": request_id,
+        "claim_count": claim_count,
+        "latency_ms": latency_ms,
+        "retry_reason": retry_reason,
+        "retry_outcome": retry_outcome,
         "success": success,
         "failure_kind": failure_kind,
         "failure_detail": failure_detail,
