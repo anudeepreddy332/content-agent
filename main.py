@@ -22,7 +22,7 @@ import uuid
 import json
 from pathlib import Path
 from agent.graph import build_graph
-from agent.runtime_guardrails import GuardrailViolation, require_safe_input
+from agent.runtime_guardrails import GuardrailViolation, require_safe_input, require_safe_output, safe_exception
 from agent.nodes import semantic_verification_accepted
 from agent.semantic_trace import (
     embed_semantic_trace,
@@ -31,7 +31,7 @@ from agent.semantic_trace import (
 )
 from config import PROMPT_VERSION, PROMPT_HASHES
 from observability.logger import get_logger
-from observability.tracing import setup_langsmith_tracing
+from observability.tracing import setup_langsmith_tracing, privacy_tracing_context
 import re
 import datetime
 
@@ -41,6 +41,18 @@ def _write_telemetry(state: dict):
     run_id = state.get("run_id", "unknown")
     out_path = Path(f"outputs/runs/{run_id}.json")
     out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def blocked_record():
+        # Separate diagnostic; never rewrite an existing exact trace.
+        blocked_path = out_path.with_name(f"{run_id}.privacy-blocked.json")
+        blocked_path.write_text(json.dumps({"run_id": run_id, "terminal_status": "policy_blocked",
+                                           "diagnostic": "unsafe_telemetry_not_persisted"}), encoding="utf-8")
+        return blocked_path
+
+    try:
+        require_safe_output("telemetry_state", state)
+    except GuardrailViolation:
+        return blocked_record()
 
     # Pre-compute slices once — used for both aggregate counts and breakdown
     report = state.get("grounding_report", [])
@@ -182,6 +194,10 @@ def _write_telemetry(state: dict):
         state,
         semantic_accepted=semantic_verification_accepted(state),
     )
+    try:
+        require_safe_output("telemetry_record", record)
+    except GuardrailViolation:
+        return blocked_record()
     out_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
     reread_validate_trace(out_path, record, state)
     return out_path
@@ -361,16 +377,22 @@ def run(topic, card_id, series, auto, brief_requirements_json):
 
     graph = build_graph()
     try:
-        result = graph.invoke(initial_state)
+        with privacy_tracing_context(run_id):
+            result = graph.invoke(initial_state)
     except Exception as e:
-        initial_state["error_log"] = [f"pipeline crash: {e}"]
+        initial_state["error_log"] = [f"pipeline crash: {safe_exception(e)}"]
         initial_state["verification_status"] = "upstream_failed"
         initial_state["terminal_status"] = "execution_failed"
         _write_telemetry(initial_state)
-        raise
+        raise click.ClickException(f"Pipeline failed: {safe_exception(e)}") from None
 
     from agent.workflow import project_terminal, terminal_api_status
     result = project_terminal(result)
+    try:
+        require_safe_output("cli_result", result)
+    except GuardrailViolation:
+        result = {"run_id": run_id, "grounding_report": [], "terminal_status": "policy_blocked",
+                  "terminal_message": "Content rejected by privacy guardrail."}
     telemetry_path = _write_telemetry(result)
     status = terminal_api_status(result)
     if status == "complete":

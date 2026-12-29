@@ -8,6 +8,8 @@ TrustedArticle values may enter state, interrupts, preview, archive, or Git.
 
 from __future__ import annotations
 
+from agent.runtime_guardrails import safe_exception
+
 import base64
 import hashlib
 import html as html_module
@@ -281,7 +283,7 @@ def sanitize_fragment(untrusted_html: str) -> TrustedFragment:
     except PolicyError:
         raise
     except Exception as exc:
-        raise PolicyError(f"sanitizer exception: {exc}") from exc
+        raise PolicyError(f"sanitizer exception: {safe_exception(exc)}") from exc
     if again != cleaned:
         raise PolicyError("sanitizer is not idempotent")
     return TrustedFragment(html=cleaned, policy_version=HTML_POLICY_VERSION)
@@ -319,7 +321,7 @@ def sanitize_review_fragment(untrusted_html: str) -> TrustedFragment:
     except PolicyError:
         raise
     except Exception as exc:
-        raise PolicyError(f"review sanitizer exception: {exc}") from exc
+        raise PolicyError(f"review sanitizer exception: {safe_exception(exc)}") from exc
     if again != cleaned:
         raise PolicyError("review sanitizer is not idempotent")
     return TrustedFragment(html=cleaned, policy_version=HTML_POLICY_VERSION)

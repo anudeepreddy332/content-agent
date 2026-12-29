@@ -51,7 +51,7 @@ from langgraph.types import Command
 from langgraph.checkpoint.sqlite import SqliteSaver
 
 from agent.graph import build_graph
-from agent.runtime_guardrails import GuardrailViolation, require_safe_input
+from agent.runtime_guardrails import GuardrailViolation, require_safe_input, require_safe_output, safe_exception
 from agent.reviewer_identity import (
     approval_origin_valid,
     InvalidReviewerCredential,
@@ -65,7 +65,7 @@ from agent.workflow import terminal_api_status, terminal, project_terminal
 from agent.html_policy import REVIEWER_APP_CSP
 from main import _build_initial_state, _make_slug, _write_telemetry
 from observability.logger import get_logger
-from observability.tracing import setup_langsmith_tracing
+from observability.tracing import setup_langsmith_tracing, privacy_tracing_context
 
 log = get_logger("api")
 
@@ -112,6 +112,7 @@ def _review_binding(run_id: str, payload: dict) -> tuple[str, str]:
 
 def _issue_review(run_id: str, payload: dict) -> dict:
     """Issue a new opaque identity for this exact pending gate and artifact."""
+    require_safe_output("api_review", payload)
     gate, artifact = _review_binding(run_id, payload)
     review_id = secrets.token_urlsafe(32)
     review = {**payload, "review_id": review_id}
@@ -139,7 +140,10 @@ def _recover_pending(run_id: str) -> dict | None:
     reg = {"status": "queued", "initial_state": dict(getattr(snapshot, "values", {}) or {}),
            "result": None, "interrupt_payload": None, "error": None, "events": queue.Queue()}
     REGISTRY[run_id] = reg
-    _issue_review(run_id, payload)
+    try:
+        _issue_review(run_id, payload)
+    except GuardrailViolation:
+        reg.update(status="policy_blocked", error="Stored review rejected by privacy guardrail.")
     return reg
 
 
@@ -179,6 +183,7 @@ def _resume_binding_valid(run_id: str, invoke_input, config: dict) -> bool:
     if not isinstance(pending, dict):
         return False
     try:
+        require_safe_output("resume_pending", pending)
         gate, artifact = _review_binding(run_id, pending)
     except ValueError:
         return False
@@ -205,6 +210,20 @@ def _extract_interrupt(result, config):
             return it.value
     return None
 
+def _privacy_blocked_result(run_id):
+    return {"run_id": run_id, "grounding_report": [],
+            **terminal("policy_blocked", "Content rejected by privacy guardrail.")}
+
+
+def _screen_graph_result(run_id, result, config):
+    payload = _extract_interrupt(result, config)
+    try:
+        require_safe_output("api_graph_result", result, payload)
+    except GuardrailViolation:
+        return _privacy_blocked_result(run_id), None
+    return result, payload
+
+
 def _advance(run_id: str, invoke_input, finalizing: bool, reviewer_id: str | None = None):
     """Run one compute segment to the next interrupt or to termination.
     Used for both the initial run (invoke_input=initial_state) and resumes
@@ -218,21 +237,21 @@ def _advance(run_id: str, invoke_input, finalizing: bool, reviewer_id: str | Non
         REGISTRY[run_id]["status"] = "finalizing" if finalizing else "running"
         trusted_review_id = (REGISTRY[run_id].get("reserved_review") or {}).get("review_id")
     try:
-        with reviewer_context(reviewer_id, run_id, review_id=trusted_review_id):
+        with reviewer_context(reviewer_id, run_id, review_id=trusted_review_id), privacy_tracing_context(run_id):
             result = GRAPH.invoke(invoke_input, config)
+        result = project_terminal(result)
+        result, payload = _screen_graph_result(run_id, result, config)
     except Exception as e:  # mirror main.py crash handler
-        log.error("api.run_crash", run_id=run_id, error=str(e))
+        log.error("api.run_crash", run_id=run_id, error=safe_exception(e))
         crash = dict(REGISTRY[run_id]["initial_state"])
-        crash["error_log"] = [f"pipeline crash: {e}"]
+        crash["error_log"] = [f"pipeline crash: {safe_exception(e)}"]
         crash["verification_status"] = "upstream_failed"
         crash.update(terminal("execution_failed"))
         _write_telemetry(crash)
         with LOCK:
-            REGISTRY[run_id].update(status="execution_failed", result=crash, error=str(e))
+            REGISTRY[run_id].update(status="execution_failed", result=crash, error=safe_exception(e))
         return
 
-    result = project_terminal(result)
-    payload = _extract_interrupt(result, config)
     with LOCK:
         if payload is not None:
             _issue_review(run_id, payload)
@@ -302,34 +321,45 @@ def _advance_streaming(run_id, invoke_input, finalizing, reviewer_id=None):
         trusted_review_id = (REGISTRY[run_id].get("reserved_review") or {}).get("review_id")
     result: dict = {}
     try:
-        with reviewer_context(reviewer_id, run_id, review_id=trusted_review_id):
+        with reviewer_context(reviewer_id, run_id, review_id=trusted_review_id), privacy_tracing_context(run_id):
             for mode, chunk in GRAPH.stream(invoke_input, config,
                                             stream_mode=["updates", "values"]):
                 if mode == "values":
+                    require_safe_output("api_stream_state", chunk)
                     result = chunk
                     continue
                 if not isinstance(chunk, dict) or "__interrupt__" in chunk:
                     continue
                 for node_name, delta in chunk.items():
-                    q.put({"event": "node", "node": node_name,
-                           "headline": _node_headline(node_name, delta or {})})
+                    event = {"event": "node", "node": node_name,
+                             "headline": _node_headline(node_name, delta or {})}
+                    require_safe_output("api_stream_event", event)
+                    q.put(event)
+        if not result:  # defensive: recover final state from the checkpoint
+            result = getattr(GRAPH.get_state(config), "values", {}) or {}
+        result = project_terminal(result)
+        result, payload = _screen_graph_result(run_id, result, config)
+    except GuardrailViolation:
+        blocked = _privacy_blocked_result(run_id)
+        with LOCK:
+            REGISTRY[run_id].update(status="policy_blocked", result=blocked, error=None)
+        _write_telemetry(blocked)
+        q.put({"event": "done", "status": "policy_blocked", "summary": blocked})
+        q.put(_SENTINEL)
+        return
     except Exception as e:  # mirror _advance / main.py crash handler
-        log.error("api.stream_crash", run_id=run_id, error=str(e))
+        log.error("api.stream_crash", run_id=run_id, error=safe_exception(e))
         crash = dict(REGISTRY[run_id]["initial_state"])
-        crash["error_log"] = [f"pipeline crash: {e}"]
+        crash["error_log"] = [f"pipeline crash: {safe_exception(e)}"]
         crash["verification_status"] = "upstream_failed"
         crash.update(terminal("execution_failed"))
         _write_telemetry(crash)
         with LOCK:
-            REGISTRY[run_id].update(status="execution_failed", result=crash, error=str(e))
-        q.put({"event": "error", "error": str(e)})
+            REGISTRY[run_id].update(status="execution_failed", result=crash, error=safe_exception(e))
+        q.put({"event": "error", "error": safe_exception(e)})
         q.put(_SENTINEL)
         return
 
-    if not result:  # defensive: recover final state from the checkpoint
-        result = getattr(GRAPH.get_state(config), "values", {}) or {}
-    result = project_terminal(result)
-    payload = _extract_interrupt(result, config)
     with LOCK:
         if payload is not None:
             payload = _issue_review(run_id, payload)
@@ -510,6 +540,10 @@ def get_run(run_id: str):
                 "git_status": r.get("git_status"),
                 "html_filename": r.get("html_filename"),
             }
+        try:
+            require_safe_output("api_status", out)
+        except GuardrailViolation:
+            return {"run_id": run_id, "status": "policy_blocked", "error": "Stored response rejected by privacy guardrail."}
         return out
 
 
@@ -606,6 +640,11 @@ async def ui_events(run_id: str):
             if item is _SENTINEL:
                 yield 'data: {"event": "segment_end"}\n\n'
                 break
+            try:
+                require_safe_output("sse_delivery", item)
+            except GuardrailViolation:
+                yield 'data: {"event": "error", "error": "Content rejected by privacy guardrail."}\n\n'
+                continue
             yield f"data: {json.dumps(item)}\n\n"
 
     return StreamingResponse(gen(), media_type="text/event-stream")
@@ -617,7 +656,7 @@ def _ls_remote_main_sha(repo_path: str, remote: str) -> str:
         cwd=repo_path, capture_output=True, text=True, timeout=30,
     )
     if proc.returncode != 0:
-        raise HTTPException(500, proc.stderr.strip() or "git ls-remote failed")
+        raise HTTPException(500, "git ls-remote failed")
     line = (proc.stdout or "").splitlines()[0] if proc.stdout else ""
     sha = line.split()[0] if line else ""
     if len(sha) != 40:
@@ -644,7 +683,7 @@ def _record_publish_outcome(run_id: str, **fields) -> None:
     try:
         _write_telemetry(updated)
     except Exception as exc:  # publish status must not be masked by audit I/O
-        log.error("ui.publish_audit_failed", run_id=run_id, error=str(exc))
+        log.error("ui.publish_audit_failed", run_id=run_id, error=safe_exception(exc))
 
 
 @app.post("/ui/runs/{run_id}/publish", dependencies=[Depends(require_auth)])
@@ -657,6 +696,12 @@ def ui_publish(run_id: str):
         if not reg:
             raise HTTPException(404, "unknown run_id")
         result = reg.get("result") or {}
+        if result.get("terminal_status") == "policy_blocked":
+            raise HTTPException(409, "Run blocked by privacy guardrail.")
+        try:
+            require_safe_output("publish", result)
+        except GuardrailViolation:
+            raise HTTPException(409, "Content rejected by privacy guardrail.") from None
         if (not approval_origin_valid(result, 1, publishing=True)
                 or not approval_origin_valid(result, 2, publishing=True)
                 or not receipt_valid(result, publishing=True)
@@ -703,13 +748,13 @@ def ui_publish(run_id: str):
         )
         raise
     except (subprocess.TimeoutExpired, OSError) as e:
-        log.error("ui.publish_error", run_id=run_id, remote=remote, error=str(e))
+        log.error("ui.publish_error", run_id=run_id, remote=remote, error=safe_exception(e))
         _record_publish_outcome(
             run_id,
             publish_status="remote_read_failed",
-            publish_error=str(e),
+            publish_error=safe_exception(e),
         )
-        raise HTTPException(500, f"git ls-remote could not run: {e}")
+        raise HTTPException(500, f"git ls-remote could not run: {safe_exception(e)}")
 
     if remote_sha != expected_remote:
         _record_publish_outcome(
@@ -726,25 +771,28 @@ def ui_publish(run_id: str):
             cwd=THEMACHINIST_REPO_PATH, capture_output=True, text=True, timeout=30,
         )
     except (subprocess.TimeoutExpired, OSError) as e:
-        log.error("ui.publish_error", run_id=run_id, remote=remote, error=str(e))
+        log.error("ui.publish_error", run_id=run_id, remote=remote, error=safe_exception(e))
         _record_publish_outcome(
             run_id,
             publish_observed_remote_sha=remote_sha,
             publish_status="push_error",
-            publish_error=str(e),
+            publish_error=safe_exception(e),
         )
-        raise HTTPException(500, f"git push could not run: {e}")
+        raise HTTPException(500, f"git push could not run: {safe_exception(e)}")
 
     if proc.returncode != 0:
+        # Fixed diagnostic categories, never subprocess-controlled text.
+        failure = ("git push failed: authentication failed"
+                   if "authentication failed" in proc.stderr.lower() else "git push failed")
         log.error("ui.publish_failed", run_id=run_id, remote=remote,
-                   returncode=proc.returncode, stderr=proc.stderr)
+                   returncode=proc.returncode)
         _record_publish_outcome(
             run_id,
             publish_observed_remote_sha=remote_sha,
             publish_status="push_failed",
-            publish_error=proc.stderr.strip() or "git push failed",
+            publish_error=failure,
         )
-        raise HTTPException(500, proc.stderr.strip() or "git push failed")
+        raise HTTPException(500, failure)
 
     try:
         after = _ls_remote_main_sha(THEMACHINIST_REPO_PATH, remote)
@@ -761,9 +809,9 @@ def ui_publish(run_id: str):
             run_id,
             publish_observed_remote_sha=remote_sha,
             publish_status="post_push_remote_read_failed",
-            publish_error=str(e),
+            publish_error=safe_exception(e),
         )
-        raise HTTPException(500, f"git ls-remote could not run after push: {e}")
+        raise HTTPException(500, f"git ls-remote could not run after push: {safe_exception(e)}")
     if after != git_commit_sha:
         _record_publish_outcome(
             run_id,

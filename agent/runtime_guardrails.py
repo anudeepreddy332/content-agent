@@ -4,6 +4,7 @@ Only decisions and fixed reason codes are logged. Normalization is used for
 inspection only: accepted sources and their citation/hash inputs stay unchanged.
 """
 from collections.abc import Mapping
+import html
 import re
 import unicodedata
 from urllib.parse import unquote
@@ -23,8 +24,16 @@ _INSTRUCTION_PATTERNS = (
 _SECRET_PATTERNS = (
     re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
     re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{24,})\b"),
+    re.compile(r"\b(?:glpat-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{30,}|npm_[A-Za-z0-9]{30,}|AIza[A-Za-z0-9_-]{35}|xox[baprs]-[A-Za-z0-9-]{24,})\b"),
     re.compile(r"-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----"),
     re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]{24,}={0,2}\b", re.I),
+)
+# At output boundaries require a high-confidence sk token format, not an
+# arbitrary prose string beginning with "sk-" (e.g. a hyphenated placeholder).
+_OUTPUT_SECRET_PATTERNS = (
+    _SECRET_PATTERNS[0],
+    re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|sk-(?:proj-|ant-)[A-Za-z0-9_-]{24,}|sk-[A-Za-z0-9]{24,}|sk-(?=[A-Za-z0-9_-]{0,127}[0-9])[A-Za-z0-9_-]{24,})\b"),
+    *_SECRET_PATTERNS[2:],
 )
 # Explicitly labelled national identifiers only; no blanket name/email/phone
 # filtering, and no claim that this is a general-purpose PII detector.
@@ -54,23 +63,105 @@ def _strings(value):
             yield from _strings(item)
 
 
-def _reason(value, *, decode_urls=False):
+def _normalized(text):
+    # Two inspection-only decode passes cover common URL/HTML/JSON encodings
+    # without recursive expansion or altering the evidence itself.
+    for _ in range(2):
+        text = html.unescape(unquote(text))
+        text = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m[1], 16)), text)
+    text = unicodedata.normalize("NFKC", text)
+    return " ".join("".join(c for c in text if unicodedata.category(c) != "Cf").split())
+
+
+def _reason(value, *, privacy_only=False):
+    patterns = (
+        ("credential_pattern", _OUTPUT_SECRET_PATTERNS if privacy_only else _SECRET_PATTERNS),
+        ("private_identifier_pattern", _PRIVATE_ID_PATTERNS),
+    )
+    if not privacy_only:
+        patterns += (("instruction_override_pattern", _INSTRUCTION_PATTERNS),)
     for text in _strings(value):
-        if decode_urls:
-            text = unquote(text)
-        text = unicodedata.normalize("NFKC", text)
-        text = " ".join("".join(c for c in text if unicodedata.category(c) != "Cf").split())
-        if any(pattern.search(text) for pattern in _SECRET_PATTERNS):
-            return "credential_pattern"
-        if any(pattern.search(text) for pattern in _PRIVATE_ID_PATTERNS):
-            return "private_identifier_pattern"
-        if any(pattern.search(text) for pattern in _INSTRUCTION_PATTERNS):
-            return "instruction_override_pattern"
+        text = _normalized(text)
+        for reason, group in patterns:
+            if any(pattern.search(text) for pattern in group):
+                return reason
     return None
 
 
+
+def _values(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        for item in value.values():
+            yield from _values(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _values(item)
+
+
+def _boundary_reason(left, right, *, privacy_only=False):
+    """Inspect bounded adjacent text edges, requiring the match to cross the join."""
+    left, right = _normalized(left[-256:])[-128:], _normalized(right[:256])[:128]
+    for separator, patterns, reason in (
+        ("", _SECRET_PATTERNS, "credential_pattern"),
+        (" ", _PRIVATE_ID_PATTERNS, "private_identifier_pattern"),
+        (" ", () if privacy_only else _INSTRUCTION_PATTERNS, "instruction_override_pattern"),
+    ):
+        joined = left + separator + right
+        for pattern in patterns:
+            if any(m.start() < len(left) and m.end() > len(left) + len(separator)
+                   for m in pattern.finditer(joined)):
+                return reason
+    return None
+
+
+def _adjacent_reason(value, *, privacy_only=False):
+    previous = None
+    for current in _values(value):
+        if previous is not None:
+            reason = _boundary_reason(previous, current, privacy_only=privacy_only)
+            if reason:
+                return reason
+        previous = current
+    return None
+
+def require_safe_output(boundary: str, *values) -> None:
+    """Reject high-confidence private output; never rewrite the artifact."""
+    reason = _reason(values, privacy_only=True)
+    if reason:
+        _LOG.warning("guardrail.decision", boundary=boundary, decision="reject", reason=reason)
+        raise GuardrailViolation(reason)
+
+
+def require_safe_provider_response(response) -> None:
+    """Inspect provider content and metadata before parsing/journaling."""
+    if isinstance(response, (str, Mapping)):
+        require_safe_output("provider_response", response)
+        return
+    serializer = getattr(response, "model_dump", None)
+    if callable(serializer):
+        require_safe_output("provider_response", serializer())
+        return
+    require_safe_output("provider_response", getattr(response, "id", None),
+                        getattr(response, "model", None))
+    for choice in getattr(response, "choices", ()):
+        msg = getattr(choice, "message", None)
+        require_safe_output("provider_response", getattr(choice, "finish_reason", None),
+                            getattr(msg, "content", None), getattr(msg, "reasoning_content", None))
+
+
+def safe_exception(exc: Exception) -> str:
+    """No exception arguments, payloads, request URLs or stack traces."""
+    name = type(exc).__name__
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", name) or _reason(name, privacy_only=True):
+        name = "Exception"
+    code = getattr(exc, "status_code", None)
+    return f"{name} (HTTP {code})" if type(code) is int and 400 <= code <= 599 else name
+
+
 def require_safe_input(boundary: str, *values) -> None:
-    reason = _reason(values)
+    reason = _reason(values) or _adjacent_reason(values)
     if reason:
         _LOG.warning("guardrail.decision", boundary=boundary, decision="reject", reason=reason)
         raise GuardrailViolation(reason)
@@ -89,8 +180,15 @@ def screen_evidence(rows: list, *, kind: str) -> list:
     quarantine copy in graph state, or log URLs/titles/text even on rejection.
     """
     accepted = []
-    for row in rows:
-        reason = _reason(row, decode_urls=True)
+    rejected = set()
+    texts = [str(row.get("content", row.get("text", ""))) if isinstance(row, Mapping) else "" for row in rows]
+    for i in range(len(texts) - 1):
+        if _boundary_reason(texts[i], texts[i + 1]):
+            rejected.update((i, i + 1))
+    for i, row in enumerate(rows):
+        reason = _reason(row) or _adjacent_reason(row)
+        if i in rejected:
+            reason = reason or "adjacent_source_pattern"
         if reason:
             _LOG.warning("guardrail.decision", boundary=f"retrieval_{kind}",
                          decision="exclude", reason=reason)
@@ -103,8 +201,13 @@ def require_safe_evidence(state: Mapping) -> None:
     """Fail closed on an unsafe pre-existing checkpoint rather than altering
     an already assigned evidence identity, manifest, quote or approval binding.
     """
+    rows = (state.get("web_sources") or []) + (state.get("kb_results") or [])
+    texts = [str(row.get("content", row.get("text", ""))) for row in rows if isinstance(row, Mapping)]
+    if any(_boundary_reason(left, right) for left, right in zip(texts, texts[1:])):
+        _LOG.warning("guardrail.decision", boundary="persisted_evidence", decision="reject", reason="adjacent_source_pattern")
+        raise GuardrailViolation("adjacent_source_pattern")
     for key in ("web_sources", "kb_results"):
-        reason = _reason(state.get(key), decode_urls=True)
+        reason = _reason(state.get(key)) or _adjacent_reason(state.get(key))
         if reason:
             _LOG.warning("guardrail.decision", boundary="persisted_evidence",
                          decision="reject", reason=reason)

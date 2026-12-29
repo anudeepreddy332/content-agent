@@ -18,7 +18,8 @@ When enabled, this normalizes LANGSMITH_TRACING to the literal string "true" tha
 langchain_core/langsmith actually check for internally (langsmith.utils.get_env_var
 requires the string "true", not "1"). Once set, LangGraph's native LangChain-callback-
 based tracing picks up every node run automatically: no graph.invoke()/build_graph()
-argument changes, no per-node instrumentation, no prompt or prompt_version change.
+prompt or prompt_version changes. Runtime invocations use a metadata-only client;
+raw provider SDK wrapping is intentionally disabled.
 structlog keeps logging every node exactly as before — this is purely additive.
 """
 import os
@@ -42,6 +43,8 @@ def setup_langsmith_tracing() -> bool:
         return False
 
     os.environ["LANGSMITH_TRACING"] = "true"
+    os.environ["LANGSMITH_HIDE_INPUTS"] = "true"
+    os.environ["LANGSMITH_HIDE_OUTPUTS"] = "true"
     log.info("tracing.langsmith_enabled", project=project)
     return True
 
@@ -49,6 +52,52 @@ def setup_langsmith_tracing() -> bool:
 def is_tracing_enabled() -> bool:
     """Cheap, import-free check of the current tracing state, intended to be called
     after setup_langsmith_tracing() has run at process startup. Used to decide
-    whether to pay the (small) cost of wrapping the LLM client for usage/cost
-    capture — never imports langsmith itself."""
+    whether to capture numeric provider usage/cost — never imports langsmith itself."""
     return os.environ.get("LANGSMITH_TRACING") == "true"
+
+
+def privacy_tracing_context(run_id=None):
+    """Native graph tracing using a metadata-only client on runtime entrypoints.
+
+    Do not wrap the provider SDK: its callbacks could record responses or
+    transport exceptions before the application's privacy check.
+    """
+    from contextlib import nullcontext
+
+    if not is_tracing_enabled():
+        return nullcontext()
+
+    from uuid import UUID
+    try:
+        correlation_id = str(UUID(run_id))
+    except (ValueError, TypeError, AttributeError):
+        correlation_id = None
+
+    from langsmith import Client
+    from langsmith.run_helpers import tracing_context
+
+    class MetadataClient(Client):
+        @staticmethod
+        def safe_fields(fields):
+            fields = dict(fields)
+            for name in ("inputs", "outputs", "events", "attachments", "serialized", "tags"):
+                fields.pop(name, None)
+            if fields.get("error"):
+                fields["error"] = "execution_failed"
+            extra = fields.pop("extra", {}) or {}
+            metadata = extra.get("metadata", {}) or {}
+            usage = metadata.get("usage_metadata", {}) or {}
+            fields["extra"] = {"metadata": {"run_id": correlation_id, "usage_metadata": {
+                key: value for key, value in usage.items()
+                if key in {"input_tokens", "output_tokens", "total_tokens", "total_cost"}
+                and type(value) in (int, float)
+            }}}
+            return fields
+
+        def create_run(self, name, inputs, run_type, **kwargs):
+            return super().create_run(name, {}, run_type, **self.safe_fields(kwargs))
+
+        def update_run(self, run_id, **kwargs):
+            return super().update_run(run_id, **self.safe_fields(kwargs))
+
+    return tracing_context(client=MetadataClient(hide_inputs=True, hide_outputs=True))

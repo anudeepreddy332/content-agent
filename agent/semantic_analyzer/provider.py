@@ -22,7 +22,10 @@ from agent.semantic_analyzer.response_contract import (
 )
 from agent.semantic_analyzer.status_engine import AdjudicationResult, adjudicate_hybrid_verifier_observations
 
+from agent.runtime_guardrails import GuardrailViolation, require_safe_output, require_safe_provider_response
+
 AnalyzerFailureKind = Literal[
+    "privacy_blocked",
     "provider",
     "response_contract",
     "quote_binding",
@@ -175,6 +178,7 @@ def analyze_semantic_evidence(
 
     started = time.time()
     try:
+        require_safe_output("semantic_provider_request", messages)
         transport_response = llm_call(
             model=model,
             messages=messages,
@@ -182,6 +186,9 @@ def analyze_semantic_evidence(
             max_tokens=max_tokens,
             response_format=response_format or {"type": "json_object"},
         )
+    except GuardrailViolation:
+        result.failure_kind = "privacy_blocked"
+        return result
     except Exception as exc:
         result.failure_kind = "provider"
         result.failure_detail = type(exc).__name__
@@ -194,6 +201,17 @@ def analyze_semantic_evidence(
     except Exception as exc:
         result.failure_kind = "provider"
         result.failure_detail = f"transport_shape:{type(exc).__name__}"
+        return result
+
+    try:
+        require_safe_provider_response(transport_response)
+    except GuardrailViolation:
+        result.failure_kind = "privacy_blocked"
+        # Usage itself is untrusted; retain only numeric counters on rejection.
+        result.usage = ({key: value for key, value in usage.items()
+                         if type(value) is int or value is None} if usage is not None else None)
+        if on_response is not None:
+            on_response(response_id=None, returned_model=None, finish_reason=None, usage=result.usage)
         return result
 
     result.raw_response = raw_content

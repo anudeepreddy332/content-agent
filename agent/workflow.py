@@ -246,6 +246,9 @@ def draft_step(state, *, run):
     response_token = _DRAFT_RESPONSE_DIAGNOSTIC.set(None)
     try:
         update = run(state)
+    except GuardrailViolation:
+        return {"quality_attempts": attempt, "iterations": ordinal, "draft_status": "invalid",
+                **terminal("policy_blocked")}
     except Exception as exc:
         return {"quality_attempts": attempt, "iterations": ordinal,
                 "draft_status": "invalid",
@@ -275,6 +278,8 @@ def verify_step(state, *, run):
         return terminal("execution_failed")
     try:
         update = run(state)
+    except GuardrailViolation:
+        return {"verification_status": "verification_error", **terminal("policy_blocked")}
     except Exception:
         return {"verification_status": "verification_error", **terminal("execution_failed")}
     update = {**update, "verification_identity": identity(state)}
@@ -289,13 +294,17 @@ def reflect_step(state, *, run):
         return terminal("execution_failed")
     try:
         update = run(state)
+    except GuardrailViolation:
+        return terminal("policy_blocked")
     except Exception as exc:
         return {"reflection_score": 0, "reflection_identity": identity(state),
                 "reflection_provenance": {"origin": "unavailable", "parse_status": "execution_failed",
                                           "provider_called": None, "reason": type(exc).__name__},
-                "error_log": [*state.get("error_log", []), f"reflect: {type(exc).__name__}: {exc}"],
+                "error_log": [*state.get("error_log", []), f"reflect: {type(exc).__name__}"],
                 **terminal("execution_failed", "Reflection execution failed.")}
     update = {**update, "reflection_identity": identity(state)}
+    if update.get("terminal_status") == "policy_blocked":
+        return update
     current = {**state, **update}
     provenance = current.get("reflection_provenance")
     score = current.get("reflection_score")
@@ -320,6 +329,8 @@ def html_step(state, *, run):
         update = run(state)
     except Exception:
         return terminal("rendering_failed")
+    if update.get("terminal_status") == "policy_blocked":
+        return update
     if resource_stopped({**state, **update}):
         update.update(terminal("resource_exhausted"))
     elif not update.get("html_output"):
@@ -332,6 +343,8 @@ def layout_step(state, *, run):
         return terminal("resource_exhausted")
     try:
         update = run(state)
+    except GuardrailViolation:
+        return terminal("policy_blocked")
     except Exception:
         # Accepted feedback already consumed an attempt; preserve the trusted
         # previous render, which can still be explicitly approved.
