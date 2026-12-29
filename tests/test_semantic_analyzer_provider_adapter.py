@@ -350,3 +350,78 @@ def test_manifest_builder_never_clips_web_content() -> None:
     )
     assert manifest[0]["source_text"] == long_content
     assert len(manifest[0]["source_text"]) == 5000
+
+
+def test_incident_derived_missing_support_is_not_adverse_evidence():
+    """Deterministic observation fixtures, not proof of live prompt behavior.
+
+    Reproduce the distinctions found in the scheduling-article audit:
+    local constants, partial compound support, actual conflicts/conditions,
+    and direct formula entailment. Preserve every observation and status.
+    """
+    propositions = [
+        "This example uses a tensor shape of (32, 64).",
+        "The schedule reduces the rate and uses no additional memory.",
+        "Every scheduler is indexed by optimizer step rather than epoch.",
+        "The schedule is always monotonic.",
+        "The cosine multiplier is zero at t=T.",
+    ]
+    draft = "\n".join(propositions)
+    claims = []
+    for i, text in enumerate(propositions):
+        start = draft.index(text)
+        claims.append({"claim_id": f"incident-{i}", "claim_text": text,
+                       "claim_span": [start, start + len(text)]})
+    # Synthetic independent passages, not original retrieved material.
+    quotes = [
+        "The demonstration elsewhere uses a tensor shape of (8, 16).",
+        "The schedule reduces the learning rate.",
+        "An epoch-indexed schedule updates its rate at the end of every epoch.",
+        "This schedule is monotonic only within its first cycle.",
+        "The multiplier is (1 + cos(pi * t / T)) / 2 for 0 <= t <= T.",
+    ]
+    source = "\n".join(quotes)
+
+    def quote(index):
+        return {"evidence_id": "WEB-001", "quote": quotes[index]}
+
+    def blocker(kind, index):
+        return {"kind": kind, "evidence_quotes": [quote(index)],
+                "explanation": "The source affirmatively restricts or conflicts with the proposition."}
+
+    observations = [
+        # External example's different dimensions do not conflict with local code.
+        {"claim_id": "incident-0", "support_quotes": [], "full_entailment": False, "blockers": []},
+        # Related support for one conjunct is partial, not itself adverse.
+        {"claim_id": "incident-1", "support_quotes": [quote(1)], "full_entailment": False, "blockers": []},
+        {"claim_id": "incident-2", "support_quotes": [], "full_entailment": False,
+         "blockers": [blocker("contradiction", 2)]},
+        {"claim_id": "incident-3", "support_quotes": [quote(3)], "full_entailment": False,
+         "blockers": [blocker("limitation", 3)]},
+        {"claim_id": "incident-4", "support_quotes": [quote(4)], "full_entailment": True, "blockers": []},
+    ]
+    result = analyze_semantic_evidence(
+        request_id="incident-derived:1:verify", draft_text=draft, claims=claims,
+        web_sources=[{"url": "https://fixture.test/schedules", "title": "Synthetic", "content": source}],
+        kb_results=[], llm_call=_mock_llm(json.dumps({"observations": observations})), model="test-model",
+    )
+    assert result.success
+    assert [r["claim_id"] for r in result.grounding_report] == [c["claim_id"] for c in claims]
+    assert [r["status"] for r in result.grounding_report] == [
+        "unverified", "weak", "unverified", "weak", "verified",
+    ]
+    assert [b["kind"] for r in result.grounding_report for b in r["blockers"]] == [
+        "contradiction", "limitation",
+    ]
+    # The external-only constraint remains: draft content cannot be passed as
+    # an invented evidence ID even when it states the claim exactly.
+    observations[0]["support_quotes"] = [{"evidence_id": "DRAFT", "quote": propositions[0]}]
+    observations[0]["full_entailment"] = True
+    invalid = analyze_semantic_evidence(
+        request_id="incident-derived:1:verify", draft_text=draft, claims=claims,
+        web_sources=[{"url": "https://fixture.test/schedules", "title": "Synthetic", "content": source}],
+        kb_results=[], llm_call=_mock_llm(json.dumps({"observations": observations})), model="test-model",
+    )
+    assert not invalid.success
+    assert invalid.failure_kind == "quote_binding"
+    assert not invalid.grounding_report

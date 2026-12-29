@@ -254,6 +254,7 @@ def build_claim_inventory(
                 "satisfies_req_ids": [],
                 "specificity": row.get("specificity", "generic"),
                 "_model_requires_citation": row.get("requires_citation"),
+                "_has_failed_anchor": False,
             }
         claim = merged[claim_id]
         # Merge repeated instances of one logical proposition: union of
@@ -265,8 +266,13 @@ def build_claim_inventory(
                 seen.add((start, end))
                 claim["occurrences"].append({"start": start, "end": end})
         claim["occurrences"].sort(key=lambda o: o["start"])
+        # A second, valid occurrence must not erase an unresolved extractor row
+        # for the same proposition. Preserve failure regardless of row order.
+        claim["_has_failed_anchor"] |= validity == ANCHOR_FAILED
         if validity == ANCHOR_AMBIGUOUS or claim["anchor_validity"] == ANCHOR_AMBIGUOUS:
             claim["anchor_validity"] = ANCHOR_AMBIGUOUS
+        elif claim["_has_failed_anchor"]:
+            claim["anchor_validity"] = ANCHOR_FAILED
         elif claim["occurrences"]:
             claim["anchor_validity"] = (
                 ANCHOR_BOUND if len(claim["occurrences"]) == 1 else ANCHOR_BOUND_MULTIPLE
@@ -286,6 +292,7 @@ def build_claim_inventory(
     claims: list[dict] = []
     for claim_id in order:
         claim = merged[claim_id]
+        claim.pop("_has_failed_anchor")
         # Deterministic override with precedence: a claim linked to a mandatory
         # brief requirement is material regardless of Call-A classification.
         if set(claim["satisfies_req_ids"]) & mandatory_req_ids and claim["material"] is not True:

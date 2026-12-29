@@ -81,7 +81,9 @@ from agent.semantic_trace import (
 from agent.semantic_analyzer.contract import (
     engine_compat_grounding_score,
 )
-from agent.semantic_analyzer.provider import analyze_semantic_evidence
+from agent.semantic_analyzer.provider import (
+    analyze_semantic_evidence, call_b_output_budget, call_b_length_retry_budget,
+)
 from agent.semantic_analyzer.contract import build_evidence_manifest
 from agent import call_b_journal
 from agent.claim_inventory import (
@@ -1577,8 +1579,10 @@ def verify_node(state: AgentState) -> dict:
             )
         return save
 
-    def _analyze(kind: str):
-        return analyze_semantic_evidence(
+    initial_budget = call_b_output_budget(len(claim_roster))
+
+    def _analyze(kind: str, budget: int):
+        result = analyze_semantic_evidence(
             request_id=request_id,
             draft_text=draft_markdown,
             claims=claim_roster,
@@ -1586,8 +1590,22 @@ def verify_node(state: AgentState) -> dict:
             kb_results=state.get("kb_results") or [],
             llm_call=_make_semantic_llm_transport(client),
             model=DEEPSEEK_MODEL,
+            max_tokens=budget,
             on_response=_response_record(kind),
         )
+        # Fixed categories and screened numeric metadata only; never log a
+        # provider response, quote, parser payload or exception arguments.
+        completion = (result.usage or {}).get("completion_tokens")
+        log.info(
+            "verify.call_b_attempt",
+            run_id=state["run_id"], attempt=kind, claim_count=len(claim_roster),
+            max_tokens=budget,
+            completion_tokens=completion if type(completion) is int else None,
+            finish_reason=result.finish_reason if result.finish_reason in ("stop", "length", "content_filter", "tool_calls") else None,
+            latency_ms=result.latency_ms,
+            failure_kind=result.failure_kind, success=result.success,
+        )
+        return result
 
     if not _identities_current():
         return {"verification_status": "verification_error",
@@ -1611,8 +1629,29 @@ def verify_node(state: AgentState) -> dict:
             **workflow.terminal("execution_failed"),
         }
     retried_observation = False
+    retry_outcome = "not_needed"
+    retry_blocked_cost = False
+    retry_reason = None
+
+    def _record_attempt(attempt: str, result, budget: int) -> None:
+        # The adapter has already screened this response. Privacy-blocked
+        # results contain no response ID, finish reason or raw output.
+        trace.setdefault("call_b_observation_attempts", []).append({
+            "request_id": request_id, "attempt": attempt,
+            "failure_kind": result.failure_kind,
+            "failure_reason": result.quote_binding_reason or result.failure_detail,
+            "quote_failure": result.quote_failure,
+            "provider_response_id": result.provider_response_id,
+            "usage": result.usage,
+            "claim_count": len(claim_roster),
+            "max_tokens": budget,
+            "finish_reason": result.finish_reason,
+            "latency_ms": result.latency_ms,
+            "success": result.success,
+        })
+
     try:
-        analyzer_result = _analyze("initial")
+        analyzer_result = _analyze("initial", initial_budget)
         initial_row = call_b_journal.lookup(state["run_id"], "initial", request_id)
         if initial_row is None or initial_row["usage_status"] != "known":
             recovered = _journal_recovery_update(state, request_id)
@@ -1628,57 +1667,62 @@ def verify_node(state: AgentState) -> dict:
             and len(set(observed_ids)) == len(observed_ids)
             and set(observed_ids) == set(expected_ids)
         )
-        if (analyzer_result.failure_kind == "quote_binding"
-                and analyzer_result.quote_binding_reason == "quote_not_found"
-                and retry_roster_valid
-                and analyzer_result.quote_failure.get("claim_id") is not None
-                and analyzer_result.quote_failure.get("evidence_id") is not None):
-            trace.setdefault("call_b_observation_attempts", []).append({
-                "request_id": request_id, "attempt": "initial", "failure_kind": "quote_binding",
-                "failure_reason": "quote_not_found",
-                "quote_failure": analyzer_result.quote_failure,
-                "provider_response_id": analyzer_result.provider_response_id,
-                "usage": analyzer_result.usage,
-            })
+        length_exhausted = (
+            analyzer_result.failure_kind == "response_contract"
+            and analyzer_result.failure_detail == "provider_length"
+            and analyzer_result.finish_reason == "length"
+        )
+        quote_retry_eligible = (
+            analyzer_result.failure_kind == "quote_binding"
+            and analyzer_result.quote_binding_reason == "quote_not_found"
+            and retry_roster_valid
+            and analyzer_result.quote_failure.get("claim_id") is not None
+            and analyzer_result.quote_failure.get("evidence_id") is not None
+        )
+        if length_exhausted or quote_retry_eligible:
+            retry_reason = "provider_length" if length_exhausted else "quote_not_found"
+            retry_budget = (
+                call_b_length_retry_budget(initial_budget) if length_exhausted else initial_budget
+            )
+            _record_attempt("initial", analyzer_result, initial_budget)
             if (not _identities_current()
                     or analyzer_result.request_id != request_id
                     or call_b_journal.digest(analyzer_result.evidence_manifest) != manifest_sha256):
                 return _journal_recovery_update(state, request_id)
-            if state.get("total_cost_usd", 0) + run_cost >= COST_GATE_USD:
-                return {
-                    "verification_status": "skipped_cost_gate",
-                    "total_tokens": state.get("total_tokens", 0) + total_new_tokens,
-                    "total_cost_usd": state.get("total_cost_usd", 0) + run_cost,
-                    "provider_usage_status": "known",
-                    "call_b_accounted_requests": sorted({
-                        *(state.get("call_b_accounted_requests") or []),
-                        request_id + ":call_a", request_id + ":initial",
-                    }),
-                    **workflow.terminal("resource_exhausted"),
-                }
-            call_b_journal.reserve(
-                run_id=state["run_id"], kind="retry", verify_key=request_id,
-                request_id=request_id, draft_sha256=draft_sha256,
-                roster_sha256=roster_sha256, manifest_sha256=manifest_sha256,
-            )
-            retried_observation = True
-            analyzer_result = _analyze("retry")
-            retry_row = call_b_journal.lookup(state["run_id"], "retry")
-            if retry_row is None or retry_row["usage_status"] != "known":
-                recovered = _journal_recovery_update(state, request_id)
-                if analyzer_result.failure_kind == "privacy_blocked":
-                    recovered.update(workflow.terminal("policy_blocked", "Provider output rejected by privacy guardrail."))
-                return recovered
-            total_new_tokens += retry_row["total_tokens"]
-            run_cost += retry_row["estimated_cost_usd"]
-            trace["call_b_observation_attempts"].append({
-                "request_id": request_id, "attempt": "retry",
-                "failure_kind": analyzer_result.failure_kind,
-                "failure_reason": analyzer_result.quote_binding_reason,
-                "quote_failure": analyzer_result.quote_failure,
-                "provider_response_id": analyzer_result.provider_response_id,
-                "usage": analyzer_result.usage,
-            })
+            # No new retry slot: the durable journal permits at most one
+            # observation recovery across the entire run (length OR quote).
+            # A length replay has the same prompt; reserve its maximum estimated
+            # output cost before dispatch, using the known original prompt usage.
+            spent = state.get("total_cost_usd", 0) + run_cost
+            projected_retry_cost = 0.0
+            if length_exhausted:
+                projected_retry_cost = (
+                    analyzer_result.usage["prompt_tokens"] * DEEPSEEK_INPUT_COST_PER_M
+                    + retry_budget * DEEPSEEK_OUTPUT_COST_PER_M
+                ) / 1_000_000
+            if spent + projected_retry_cost >= COST_GATE_USD:
+                retry_outcome = "blocked_cost"
+                retry_blocked_cost = True
+            elif call_b_journal.lookup(state["run_id"], "retry") is not None:
+                retry_outcome = "blocked_retry_cap"
+            else:
+                call_b_journal.reserve(
+                    run_id=state["run_id"], kind="retry", verify_key=request_id,
+                    request_id=request_id, draft_sha256=draft_sha256,
+                    roster_sha256=roster_sha256, manifest_sha256=manifest_sha256,
+                )
+                retried_observation = True
+                analyzer_result = _analyze("retry", retry_budget)
+                retry_row = call_b_journal.lookup(state["run_id"], "retry")
+                if retry_row is None or retry_row["usage_status"] != "known":
+                    recovered = _journal_recovery_update(state, request_id)
+                    if analyzer_result.failure_kind == "privacy_blocked":
+                        recovered.update(workflow.terminal("policy_blocked", "Provider output rejected by privacy guardrail."))
+                    return recovered
+                total_new_tokens += retry_row["total_tokens"]
+                run_cost += retry_row["estimated_cost_usd"]
+                _record_attempt("retry", analyzer_result, retry_budget)
+                retry_outcome = "succeeded" if analyzer_result.success else "failed"
     except Exception as exc:
         try:
             recovered = _journal_recovery_update(state, request_id)
@@ -1752,13 +1796,32 @@ def verify_node(state: AgentState) -> dict:
             engine_status_by_claim=engine_status_by_claim,
             raw_response=analyzer_result.raw_response,
             quote_failure=analyzer_result.quote_failure,
+            claim_count=len(claim_roster),
+            latency_ms=analyzer_result.latency_ms,
+            retry_reason=retry_reason,
+            retry_outcome=retry_outcome,
         )
         if analyzer_result.failure_kind in ("provider", "quote_binding"):
             verification_status = "verification_error"
         else:
             verification_status = "parse_failed"
-        if retried_observation:
+        if retried_observation or retry_reason == "provider_length":
             verification_status = "verification_error"
+        if retry_blocked_cost:
+            verification_status = "skipped_cost_gate"
+        terminal_update = {}
+        if retry_blocked_cost:
+            terminal_update = workflow.terminal("resource_exhausted", "Call B recovery blocked by the cost gate.")
+        elif (retry_reason == "provider_length"
+              or analyzer_result.failure_detail == "provider_length"):
+            terminal_update = workflow.terminal(
+                "execution_failed",
+                "Call B output budget exhausted; semantic verification could not complete."
+                if analyzer_result.failure_detail == "provider_length"
+                else "Call B recovery after output exhaustion returned an invalid observation.",
+            )
+        elif retried_observation or analyzer_result.failure_kind == "quote_binding":
+            terminal_update = workflow.terminal("execution_failed", "Call B observation was invalid.")
         grounding_report = list(analyzer_result.grounding_report or [])
         _attach_specificity(grounding_report, specificity_by_id)
         _attach_inventory_fields(grounding_report, claim_inventory)
@@ -1772,6 +1835,11 @@ def verify_node(state: AgentState) -> dict:
             failure_kind=analyzer_result.failure_kind,
             failure_detail=analyzer_result.failure_detail,
             verification_status=verification_status,
+            claim_count=len(claim_roster),
+            max_tokens=analyzer_result.max_tokens,
+            completion_tokens=(analyzer_result.usage or {}).get("completion_tokens"),
+            finish_reason=analyzer_result.finish_reason,
+            retry_outcome=retry_outcome,
         )
         return {
             "grounding_report": grounding_report,
@@ -1791,8 +1859,7 @@ def verify_node(state: AgentState) -> dict:
             "semantic_trace": trace,
             "provider_usage_status": "known",
             "call_b_accounted_requests": accounted_requests,
-            **(workflow.terminal("execution_failed", "Call B observation was invalid.")
-               if retried_observation or analyzer_result.failure_kind == "quote_binding" else {}),
+            **terminal_update,
         }
 
     grounding_report = copy.deepcopy(analyzer_result.grounding_report)
@@ -1846,6 +1913,10 @@ def verify_node(state: AgentState) -> dict:
         engine_status_by_claim=engine_status_by_claim,
         raw_response=analyzer_result.raw_response,
         quote_failure=analyzer_result.quote_failure,
+        claim_count=len(claim_roster),
+        latency_ms=analyzer_result.latency_ms,
+        retry_reason=retry_reason,
+        retry_outcome=retry_outcome,
     )
 
     grounding_score = engine_compat_grounding_score(grounding_report)
@@ -3220,12 +3291,12 @@ def has_blocking_semantic_blockers(grounding_report: list | None) -> bool:
 
 _BLOCKER_REPAIR_GUIDANCE = {
     "contradiction": (
-        "The quoted evidence contradicts this claim. Correct or narrow the claim so "
-        "it no longer conflicts with the quoted evidence."
+        "Check the reported contradiction against the exact quote. Correct or narrow "
+        "an actual conflict; if the quote only lacks support, ground or narrow the claim."
     ),
     "limitation": (
-        "The quoted evidence states a limitation/qualifier this claim omits. Add the "
-        "omitted qualifier so the claim matches the evidence exactly."
+        "Check whether the exact quote establishes an omitted limitation/qualifier. "
+        "Add an actual qualifier; if support is incomplete instead, ground or narrow the claim."
     ),
 }
 
@@ -3263,7 +3334,7 @@ def _format_semantic_blocker_feedback(grounding_report: list | None) -> tuple[st
                 quote = (span.get("text") or "").strip()
                 if quote:
                     lines.append(
-                        f"  adverse evidence ({span.get('evidence_id') or 'unknown'}): \"{quote}\""
+                        f"  reported adverse evidence ({span.get('evidence_id') or 'unknown'}): \"{quote}\""
                     )
             guidance = _BLOCKER_REPAIR_GUIDANCE.get(blocker.get("kind"))
             if guidance:

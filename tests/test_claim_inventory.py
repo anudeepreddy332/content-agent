@@ -633,3 +633,77 @@ def test_hitl_api_payload_includes_inventory_summary(base_state, monkeypatch):
     assert result['terminal_status'] == 'execution_failed'
     assert captured == {}
     assert nodes.claim_inventory_summary(verified['claim_inventory']) is not None
+
+
+# Incident 71c12ee6: an exact four-space quote also matched an eight-space
+# occurrence in a different loop. Section labels cannot establish identity.
+_INCIDENT_CODE = """## Code
+```python
+for step in range(total_steps):
+    x = torch.randn(32, 64)
+    y = torch.randn(32, 1)
+    scheduler.step()
+```
+```python
+for lr in lrs:
+    for _ in range(50):
+        x = torch.randn(32, 64)
+        y = torch.randn(32, 1)
+        opt.step()
+```
+"""
+_INCIDENT_CLAIM = "The example training loop uses a batch of 32 samples with 64 input features."
+_INCIDENT_LINE = "    x = torch.randn(32, 64)"
+
+
+@pytest.mark.parametrize("section", ["code_snippets", "technical_dive", None])
+def test_incident_repeated_indented_code_fails_closed(section):
+    row = _row(_INCIDENT_CLAIM, _INCIDENT_LINE, section=section,
+               claim_type="code", material=False)
+    inv = _build(_INCIDENT_CODE, parse_claim_inventory_rows(json.dumps([row])))
+    claim, = inv["claims"]
+    assert claim["anchor_validity"] == ANCHOR_AMBIGUOUS
+    assert len(claim["occurrences"]) == 2
+    assert inventory_critical_failures(inv) == [claim]
+
+
+@pytest.mark.parametrize("count", [50, 58, 60, 69])
+def test_incident_unique_context_and_complete_roster(count):
+    # Real repeated line/context pattern; other rows are deterministic stand-ins.
+    lines = [f"Independent example proposition {i}." for i in range(count - 1)]
+    draft = _INCIDENT_CODE + "\n".join(lines)
+    row = _row(_INCIDENT_CLAIM, _INCIDENT_LINE, section="code_snippets",
+               claim_type="code", material=False)
+    rows = [row] + [_row(line, line) for line in lines]
+    original = _build(draft, rows)
+    assert original["counts"]["anchor_ambiguous"] == 1
+    corrected = _build(draft, [{**row, "anchor_quote": "for step in range(total_steps):\n" + _INCIDENT_LINE}, *rows[1:]])
+    assert not inventory_critical_failures(corrected)
+    assert corrected["counts"]["total"] == count
+    assert [c["claim_id"] for c in original["claims"]] == [c["claim_id"] for c in corrected["claims"]]
+    assert len(call_b_roster(corrected)) == count
+    span, = corrected["claims"][0]["occurrences"]
+    assert draft[span["start"]:span["end"]] == corrected["claims"][0]["anchor_quote"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_duplicate_missing_occurrence_cannot_be_erased(reverse):
+    rows = [_row("System A improves latency.", DRAFT),
+            _row("System A improves latency.", "missing occurrence", material=False)]
+    if reverse:
+        rows.reverse()
+    inv = _build(DRAFT, rows)
+    claim, = inv["claims"]
+    assert claim["material"] is True
+    assert claim["anchor_validity"] == ANCHOR_FAILED
+    assert inventory_critical_failures(inv) == [claim]
+    assert len(claim["occurrences"]) == 1
+
+
+def test_repeated_compound_anchor_is_not_resolved_by_section_label():
+    draft = f"## Intro\n{DRAFT}\n## Code\n{DRAFT}"
+    rows = [_row("System A improves latency.", DRAFT, section="code_snippets"),
+            _row("System A reduces storage cost.", DRAFT, section="problem_framing")]
+    inv = _build(draft, rows)
+    assert len(inventory_critical_failures(inv)) == 2
+    assert len(inv["claims"]) == 2

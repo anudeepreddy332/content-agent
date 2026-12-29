@@ -32,7 +32,26 @@ AnalyzerFailureKind = Literal[
     "adjudication_invalid",
 ]
 
-CALL_B_MAX_TOKENS = 8_000
+# Output budget is a capacity allowance, not a claim/quote limit. The incident
+# exhausted 8k for 50 and 60 claims; give larger rosters ~2x that observed
+# per-claim lower bound, while preserving the old floor for small rosters.
+CALL_B_MIN_TOKENS = 8_000
+CALL_B_MAX_TOKENS = 16_000
+CALL_B_RETRY_MAX_TOKENS = 24_000
+
+
+def call_b_output_budget(claim_count: int) -> int:
+    """Bound the initial allowance; never modify the roster or evidence."""
+    if type(claim_count) is not int or claim_count < 0:
+        raise ValueError("invalid claim count")
+    return min(CALL_B_MAX_TOKENS, max(CALL_B_MIN_TOKENS, 1_024 + 320 * claim_count))
+
+
+def call_b_length_retry_budget(initial_budget: int) -> int:
+    """One larger allowance, sharing the existing durable observation retry."""
+    if type(initial_budget) is not int or not CALL_B_MIN_TOKENS <= initial_budget <= CALL_B_MAX_TOKENS:
+        raise ValueError("invalid initial Call B budget")
+    return min(CALL_B_RETRY_MAX_TOKENS, 2 * initial_budget)
 
 
 class LLMTransport(Protocol):
@@ -152,12 +171,16 @@ def analyze_semantic_evidence(
     model: str,
     system_prompt: str | None = None,
     temperature: float = 0.1,
-    max_tokens: int = CALL_B_MAX_TOKENS,
+    max_tokens: int | None = None,
     schema_version: int = 1,
     response_format: dict[str, str] | None = None,
     on_response: Any | None = None,
 ) -> SemanticAnalyzerResult:
     """End-to-end semantic analysis: manifest → LLM → bind → adjudicate → grounding_report."""
+    if max_tokens is None:
+        max_tokens = call_b_output_budget(len(claims))
+    if type(max_tokens) is not int or not 1 <= max_tokens <= CALL_B_RETRY_MAX_TOKENS:
+        raise ValueError("invalid Call B output budget")
     result = SemanticAnalyzerResult(request_id=request_id, success=False)
     result.max_tokens = max_tokens
     evidence_manifest = build_evidence_manifest(
