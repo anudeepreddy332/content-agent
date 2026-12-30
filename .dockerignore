@@ -17,3 +17,6 @@ kb/chroma_db/
 .DS_Store
 *.md
 !README.md
+# Runtime prompts and versioned local KB seed articles must be in the image.
+!prompts/*.md
+!kb/seed_docs/*.md

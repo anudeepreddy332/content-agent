@@ -69,7 +69,8 @@ export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 export KB_BACKEND=cswp_local DEEPSEEK_MODEL=deepseek-flash
 export CONTENT_EVIDENCE_CONTRACT=evidence-v2
 export PUBLISH_TARGET="" GIT_PUSH_ENABLED=false LANGSMITH_TRACING=false
-unset HITL_AUTO_APPROVE HITL_TEST_REVIEWER_ID CONFIRM_PRODUCTION_PUBLISH
+export HITL_AUTO_APPROVE=0 HITL_TEST_MODE=0
+unset HITL_TEST_REVIEWER_ID CONFIRM_PRODUCTION_PUBLISH
 mkdir -p outputs
 export CONTENT_RELEASE_MANIFEST="$PWD/outputs/release-identity.json"
 uv run python scripts/release_identity.py create --contract evidence-v2 --manifest "$CONTENT_RELEASE_MANIFEST"

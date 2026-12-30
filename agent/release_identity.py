@@ -17,17 +17,26 @@ def _hash(path):
 def _source_hashes(root):
     files = [root / n for n in ("uv.lock", "pyproject.toml", "config.py", "main.py", "Dockerfile")]
     for directory, pattern in (("agent", "*.py"), ("api", "*.py"), ("prompts", "*.md"),
-                               ("static", "*"), ("observability", "*.py")):
+                               ("static", "*"), ("observability", "*.py"), ("tools", "*.py"),
+                               ("kb/seed_docs", "*.md"), ("kb/indexes", "*.json"), ("kb/indexes", "*.jsonl")):
         files.extend(p for p in (root / directory).rglob(pattern) if p.is_file())
     return {str(p.relative_to(root)): _hash(p) for p in sorted(set(files))}
 
 
 def runtime_config():
     import config
-    return {key: getattr(config, key) for key in (
+    fields = {key: getattr(config, key) for key in (
         "DEEPSEEK_MODEL", "COST_GATE_USD", "MAX_ITERATIONS", "UVR_THRESHOLD",
         "REFLECTION_THRESHOLD", "LLM_TIMEOUT_S", "KB_BACKEND",
         "DEEPSEEK_INPUT_COST_PER_M", "DEEPSEEK_OUTPUT_COST_PER_M")}
+    # Hash endpoints, never expose their values (a misconfigured URL could
+    # contain a credential). Persist behavior toggles as normalized booleans.
+    fields["provider_endpoint_sha256"] = hashlib.sha256(config.DEEPSEEK_BASE_URL.encode()).hexdigest()
+    fields["kb_endpoint_sha256"] = hashlib.sha256(config.QDRANT_URL.encode()).hexdigest()
+    for flag in ("M4_FORCE_REVISE", "M4_GROUNDING_FEEDBACK", "M4_FREEZE_CACHE",
+                 "HITL_AUTO_APPROVE", "HITL_TEST_MODE", "GIT_PUSH_ENABLED", "LANGSMITH_TRACING"):
+        fields[flag] = os.environ.get(flag, "").lower() in ("1", "true")
+    return fields
 
 
 def create_manifest(root, version):
@@ -52,6 +61,8 @@ def validate_manifest(root, manifest, version):
         raise ValueError("release identity mismatch")
     if (root / ".git").exists():
         sha = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+        if subprocess.check_output(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no"], text=True).strip():
+            raise ValueError("tracked checkout is dirty")
         if sha != manifest.get("git_sha"):
             raise ValueError("release commit mismatch")
     return {"git_sha": manifest["git_sha"], "identity_sha256": manifest["identity_sha256"],
@@ -59,6 +70,9 @@ def validate_manifest(root, manifest, version):
 
 
 def current_identity(version):
+    if version == V2 and any(os.environ.get(key, "").lower() in ("1", "true")
+                            for key in ("HITL_AUTO_APPROVE", "HITL_TEST_MODE")):
+        raise ValueError("V2 candidate requires real human approval")
     path = os.environ.get("CONTENT_RELEASE_MANIFEST")
     if not path:
         if version == V2:

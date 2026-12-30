@@ -215,7 +215,9 @@ def derive_proofs(state, inventory):
         if occurrences and len(candidates) == len(occurrences) and len({c["outcome"] for c in candidates}) == 1:
             core = {"version": PROOF_VERSION, "run_id": state.get("run_id"),
                     "episode": state.get("quality_episode"), "attempt": state.get("quality_attempts"),
-                    "iteration": state.get("iterations"), "claim_id": claim["claim_id"],
+                    "iteration": state.get("iterations"),
+                    "request_id": f"{state.get('run_id')}:{state.get('iterations')}:verify",
+                    "claim_id": claim["claim_id"],
                     "claim_sha256": sha(claim["claim_text"]), "draft_sha256": sha(draft),
                     "parser": "commonmark-python-ast-v1", "facts": candidates,
                     "assumptions": ["Syntax only; no runtime execution, alias or API semantics inferred."]}

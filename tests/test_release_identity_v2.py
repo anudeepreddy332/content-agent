@@ -35,3 +35,15 @@ def test_offline_rollback_keeps_both_runtime_states(tmp_path, monkeypatch):
         release.validate_manifest(stable, a, "evidence-v1")
     for root, manifest in ((stable, a), (candidate, b)):
         assert (root / "outputs" / "checkpoints.sqlite").read_bytes() == manifest["git_sha"].encode()
+
+
+def test_dirty_checkout_and_synthetic_mode_rejected(tmp_path, monkeypatch):
+    monkeypatch.setattr(release, "runtime_config", lambda: {"model": "fixture"})
+    root = tmp_path / "candidate"
+    manifest = make_checkout(root, "original")
+    (root / "main.py").write_text("different")
+    with pytest.raises(ValueError):
+        release.validate_manifest(root, manifest, "evidence-v2")
+    monkeypatch.setenv("HITL_TEST_MODE", "1")
+    with pytest.raises(ValueError, match="real human approval"):
+        release.current_identity("evidence-v2")

@@ -1530,6 +1530,7 @@ def verify_node(state: AgentState) -> dict:
         original_roster_sha = call_b_journal.digest(raw_claim_rows)
         reserved = False
         recovery_tokens, recovery_cost = None, None
+        recovery_completion, recovery_finish = None, None
         try:
             if (len(draft_markdown.encode()) <= 100_000 and len(raw_claim_rows) <= 200
                     and state.get("total_cost_usd", 0) + run_cost + max_cost < COST_GATE_USD
@@ -1546,6 +1547,10 @@ def verify_node(state: AgentState) -> dict:
                 )
                 require_safe_provider_response(response)
                 recovery_tokens, recovery_cost = response.usage.total_tokens, _cost(response.usage)
+                recovery_completion = response.usage.completion_tokens
+                recovery_finish = response.choices[0].finish_reason
+                if recovery_finish not in ("stop", "length", "content_filter", "tool_calls"):
+                    recovery_finish = None
                 total_new_tokens += recovery_tokens
                 run_cost += recovery_cost
                 if response.choices[0].finish_reason != "stop":
@@ -1578,11 +1583,12 @@ def verify_node(state: AgentState) -> dict:
         trace.setdefault("anchor_recovery_attempts", []).append({"request_id": request_id,
             "original_roster_sha256": original_roster_sha, "draft_sha256": draft_sha256,
             "outcome": recovery_status, "total_tokens": recovery_tokens, "estimated_cost_usd": recovery_cost,
+            "completion_tokens": recovery_completion, "finish_reason": recovery_finish,
             "latency_ms": round((time.monotonic() - recovery_start) * 1000),
             "requested_output_budget": anchor_recovery.MAX_OUTPUT, "unresolved_count": len(critical_failures)})
         log.info("verify.anchor_recovery", run_id=state["run_id"], outcome=recovery_status,
                  unresolved_count=len(critical_failures), completion_budget=anchor_recovery.MAX_OUTPUT,
-                 total_tokens=recovery_tokens)
+                 total_tokens=recovery_tokens, completion_tokens=recovery_completion, finish_reason=recovery_finish)
         if reserved and recovery_tokens is None:
             return {"verification_status": "inventory_failed", "claim_inventory": claim_inventory,
                     "total_tokens": state.get("total_tokens", 0) + total_new_tokens,
