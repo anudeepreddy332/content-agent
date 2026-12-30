@@ -162,7 +162,8 @@ def extract(*, state, verify_key, draft, messages, model, transport, account):
             finish = diagnostic["response"]["finish_reason"]
             if finish not in ("stop", "length", "content_filter", "tool_calls"):
                 finish = None
-            raw = response.choices[0].message.content.strip()
+            content = response.choices[0].message.content
+            raw = "" if content is None else content.strip()
             try:
                 parsed = json.loads(raw)
                 if not isinstance(parsed, list) or not parsed:

@@ -178,3 +178,12 @@ def test_recovery_cap_applies_across_iterations(monkeypatch):
     calls = install(monkeypatch, [response(raw, "length")])
     result = nodes.verify_node(state)
     assert len(calls) == 1 and "length_retry_cap" in result["terminal_message"]
+
+
+def test_null_content_length_still_uses_bounded_recovery(monkeypatch):
+    state, raw, b = fixture()
+    calls = install(monkeypatch, [response(None, "length"), response(raw), response(b)])
+    result = nodes.verify_node(state)
+    assert result["verification_status"] == "completed" and result["total_tokens"] == 300
+    assert len(calls) == 3 and calls[0]["messages"] == calls[1]["messages"]
+    assert result["semantic_trace"]["call_a_attempts"][0]["outcome"] == "provider_length"
