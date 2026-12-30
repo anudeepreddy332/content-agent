@@ -8,7 +8,7 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-from agent.claim_inventory import bind_anchor_occurrences, compute_claim_id, _row_anchor_validity, ANCHOR_UNRESOLVED
+from agent.claim_inventory import bind_anchor_occurrences, bind_inventory_row, compute_claim_id, _row_anchor_validity, ANCHOR_UNRESOLVED
 
 MAX_OUTPUT = 4096
 
@@ -52,7 +52,7 @@ def unresolved_rows(draft, rows):
     result = []
     for i, row in enumerate(rows):
         quote = row["anchor_quote"]
-        spans = bind_anchor_occurrences(draft, quote)
+        spans = bind_inventory_row(draft, row)
         if _row_anchor_validity(row["claim_text"], quote, spans) in ANCHOR_UNRESOLVED:
             result.append({"row_id": i, "claim_id": compute_claim_id(row["claim_text"]),
                            "claim_text": row["claim_text"], "anchor_quote": quote})

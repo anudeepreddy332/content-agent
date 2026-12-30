@@ -140,6 +140,73 @@ def bind_anchor_occurrences(draft_markdown: str, anchor_quote: str) -> list[tupl
     return spans
 
 
+def _python_statement_spans(draft_markdown: str) -> set[tuple[int, int]]:
+    """Full-line, single-line Python statement bodies from bounded fenced ASTs.
+
+    Reuse the existing static parser's exact fence and resource constraints.
+    This establishes source location, never semantic entailment or execution.
+    """
+    import ast
+
+    from agent.evidence_v2 import _blocks
+
+    spans = set()
+    for _, _, nodes, offsets in _blocks(draft_markdown):
+        for node in nodes:
+            if not isinstance(node, ast.stmt) or node.lineno != node.end_lineno:
+                continue
+            start = offsets[node.lineno - 1] + node.col_offset
+            end = offsets[node.end_lineno - 1] + node.end_col_offset
+            left = draft_markdown.rfind("\n", 0, start) + 1
+            right = draft_markdown.find("\n", end)
+            if right < 0:
+                right = len(draft_markdown)
+            # Only ASCII space indentation and complete statements: string
+            # contents, comments, semicolon fragments and partial expressions
+            # cannot authorize narrower occurrence selection.
+            if end == right and all(ch == " " for ch in draft_markdown[left:start]):
+                spans.add((start, end))
+    return spans
+
+
+def bind_inventory_row(draft_markdown, row, *, schema_version=2, statement_spans=None):
+    """Resolve a V2 indented full-line anchor, not a guessed example referent.
+
+    Literal indentation is part of the extractor's exact quotation. Refine
+    only an ambiguous code row whose every substring match is the suffix of
+    an entire AST statement line and exactly ONE candidate begins at the
+    physical line boundary. Never filter identical full-line repetitions or
+    a mixture of code and prose/string/comment matches. V1 is unchanged.
+    """
+    quote = row["anchor_quote"]
+    spans = bind_anchor_occurrences(draft_markdown, quote)
+    if (schema_version != 2 or row.get("claim_type") != "code"
+            or row.get("section") != "code_snippets"
+            or _row_anchor_validity(row["claim_text"], quote, spans) != ANCHOR_AMBIGUOUS
+            or not quote.startswith(" ") or "\n" in quote or "\r" in quote or "\t" in quote):
+        return spans
+    indent = len(quote) - len(quote.lstrip(" "))
+    if indent == len(quote):
+        return spans
+    exact_lines = []
+    for start, end in spans:
+        left = draft_markdown.rfind("\n", 0, start) + 1
+        right = draft_markdown.find("\n", end)
+        if right < 0:
+            right = len(draft_markdown)
+        if end != right or any(ch != " " for ch in draft_markdown[left:start]):
+            return spans
+        if start == left:
+            exact_lines.append((start, end))
+    if len(exact_lines) != 1:
+        return spans
+    if statement_spans is None:
+        statement_spans = _python_statement_spans(draft_markdown)
+    if any((start + indent, end) not in statement_spans for start, end in spans):
+        return spans
+    return exact_lines
+
+
 def _row_anchor_validity(claim_text: str, anchor_quote: str, occurrences: list[tuple[int, int]]) -> str:
     """Deterministic anchor disposition for one extractor row.
 
@@ -249,6 +316,7 @@ def build_claim_inventory(
     mandatory_req_ids = {r["req_id"] for r in requirements if r.get("mandatory") is True}
 
     section_spans = _draft_section_spans(draft_markdown) if schema_version == 2 else []
+    statement_spans = None
     merged: dict[str, dict] = {}
     order: list[str] = []
     for row in raw_claims:
@@ -256,6 +324,12 @@ def build_claim_inventory(
         anchor_quote = row["anchor_quote"]
         claim_id = compute_claim_id(claim_text)
         occurrences = bind_anchor_occurrences(draft_markdown, anchor_quote)
+        if (schema_version == 2 and row.get("claim_type") == "code"
+                and row.get("section") == "code_snippets" and anchor_quote.startswith(" ")
+                and _row_anchor_validity(claim_text, anchor_quote, occurrences) == ANCHOR_AMBIGUOUS):
+            if statement_spans is None:
+                statement_spans = _python_statement_spans(draft_markdown)
+            occurrences = bind_inventory_row(draft_markdown, row, statement_spans=statement_spans)
         validity = _row_anchor_validity(claim_text, anchor_quote, occurrences)
         if section_spans and row.get("section") and any(
                 _section_at(section_spans, start, end) != row["section"] for start, end in occurrences):
