@@ -9,6 +9,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 exec uv run pytest \
+  tests/test_evidence_v2.py \
   tests/test_hybrid_verifier_status_engine.py \
   tests/test_semantic_analyzer_quote_binding.py \
   tests/test_semantic_analyzer_contract.py \

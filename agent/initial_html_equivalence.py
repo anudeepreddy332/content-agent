@@ -267,8 +267,11 @@ def assert_section_equivalent(section: str, raw: str, rendered: str) -> None:
 
 def receipt_for_article(state: dict, body_html: str) -> dict:
     source = source_identity(state)
+    from agent.evidence_v2 import V2, contract
     return {
-        "contract_version": CONTRACT_VERSION,
+        "contract_version": CONTRACT_VERSION + "-evidence-v2" if contract(state) == V2 else CONTRACT_VERSION,
+        **({"evidence_binding_sha256": (state.get("gate1_evidence_signoff") or {}).get("evidence_binding_sha256"),
+            "release_identity": state.get("release_identity")} if contract(state) == V2 else {}),
         "run_id": state.get("run_id"),
         "draft_sha256": sha256_utf8(state["draft_markdown"]),
         "source_key_sha256": source,
@@ -284,18 +287,10 @@ def receipt_valid(state: dict) -> bool:
     if not isinstance(receipt, dict) or not isinstance(html, str) or not isinstance(body, str):
         return False
     try:
-        source = source_identity(state)
-        body_key = _digest(visible_key(body))
+        expected_receipt = receipt_for_article(state, body)
     except (PolicyError, KeyError, TypeError, ValueError):
         return False
-    if receipt != {
-        "contract_version": CONTRACT_VERSION,
-        "run_id": state.get("run_id"),
-        "draft_sha256": sha256_utf8(state["draft_markdown"]),
-        "source_key_sha256": source,
-        "body_key_sha256": body_key,
-        "html_policy_version": HTML_POLICY_VERSION,
-    }:
+    if receipt != expected_receipt:
         return False
     if state.get("html_policy_version") != HTML_POLICY_VERSION or state.get("html_sha256") != sha256_utf8(html):
         return False

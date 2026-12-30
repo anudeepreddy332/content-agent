@@ -90,7 +90,11 @@ def _draft_failure_entry(state: dict, exc: Exception) -> str:
 
 
 def identity(state):
+    from agent.evidence_v2 import V1, contract
+
     return {
+        **({"evidence_contract": contract(state), "release_identity": state.get("release_identity")}
+           if contract(state) != V1 else {}),
         "run_id": state.get("run_id"),
         "draft_sha256": sha256((state.get("draft_markdown") or "").encode()).hexdigest(),
         "episode": state.get("quality_episode"),

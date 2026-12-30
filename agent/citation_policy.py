@@ -27,6 +27,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from agent import evidence_v2
 from agent.html_policy import PolicyError, normalize_citation_url
 from agent.material_policy import _integrity_failure
 from agent.semantic_analyzer.contract import KB_SOURCE_LIMIT, WEB_SOURCE_LIMIT
@@ -300,11 +301,14 @@ def build_citation_plan(state: dict) -> dict:
     row_by_id = {r.get("claim_id"): r for r in grounding_report}
     expected, observed = _roster_ids(inventory, grounding_report)
 
+    local_allowed = evidence_v2.contract(state) == evidence_v2.V2 and evidence_v2.valid_state(state)
     grouped: dict[tuple[int, int], dict] = {}
     applicable: list[str] = []
     for claim in inventory.get("claims") or []:
         claim_id = claim.get("claim_id")
         row = row_by_id.get(claim_id)
+        if row and row.get("evidence_authority") == "local" and local_allowed:
+            continue
         if not _is_citation_applicable(claim, row):
             continue
         applicable.append(claim_id)
@@ -360,6 +364,9 @@ def evaluate_citation_policy(*, state: dict) -> CitationPolicyResult:
     inventory = state.get("claim_inventory")
     grounding_report = state.get("grounding_report") or []
     draft_markdown = state.get("draft_markdown") or ""
+
+    if not evidence_v2.valid_state(state):
+        return _hitl_result(state_name="integrity_failure", reasons=["evidence_contract_invalid"])
 
     # Absent inventory (pre-2A / hand-built): keep Slice-1 citation HTML path.
     # Slice 2c is authoritative only when a current-draft inventory exists.

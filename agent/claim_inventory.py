@@ -206,6 +206,26 @@ def normalize_brief_requirements(raw: Any) -> list[dict]:
     return out
 
 
+def _draft_section_spans(draft):
+    from markdown_it import MarkdownIt
+
+    names = {"Problem Framing": "problem_framing", "Technical Deep-Dive": "technical_dive",
+             "Code": "code_snippets", "Takeaways": "takeaways"}
+    offsets = [0]
+    for line in draft.splitlines(keepends=True):
+        offsets.append(offsets[-1] + len(line))
+    tokens = MarkdownIt("commonmark").parse(draft)
+    headings = [(offsets[t.map[0]], names[tokens[i + 1].content])
+                for i, t in enumerate(tokens[:-1]) if t.type == "heading_open"
+                and t.tag == "h2" and t.level == 0 and tokens[i + 1].content in names]
+    return [(start, headings[i + 1][0] if i + 1 < len(headings) else len(draft), name)
+            for i, (start, name) in enumerate(headings)]
+
+
+def _section_at(spans, start, end):
+    return next((name for left, right, name in spans if left <= start < end <= right), None)
+
+
 def build_claim_inventory(
     *,
     run_id: str,
@@ -213,6 +233,7 @@ def build_claim_inventory(
     draft_markdown: str,
     raw_claims: list[dict],
     brief_requirements: list[dict] | None = None,
+    schema_version: int = 1,
 ) -> dict:
     """Build the canonical ClaimInventory for ONE exact draft version.
 
@@ -227,6 +248,7 @@ def build_claim_inventory(
     requirements = normalize_brief_requirements(brief_requirements)
     mandatory_req_ids = {r["req_id"] for r in requirements if r.get("mandatory") is True}
 
+    section_spans = _draft_section_spans(draft_markdown) if schema_version == 2 else []
     merged: dict[str, dict] = {}
     order: list[str] = []
     for row in raw_claims:
@@ -235,6 +257,9 @@ def build_claim_inventory(
         claim_id = compute_claim_id(claim_text)
         occurrences = bind_anchor_occurrences(draft_markdown, anchor_quote)
         validity = _row_anchor_validity(claim_text, anchor_quote, occurrences)
+        if section_spans and row.get("section") and any(
+                _section_at(section_spans, start, end) != row["section"] for start, end in occurrences):
+            validity = ANCHOR_FAILED
 
         if claim_id not in merged:
             order.append(claim_id)
@@ -264,7 +289,11 @@ def build_claim_inventory(
         for start, end in occurrences:
             if (start, end) not in seen:
                 seen.add((start, end))
-                claim["occurrences"].append({"start": start, "end": end})
+                occurrence = {"start": start, "end": end}
+                if schema_version == 2:
+                    occurrence.update(quote=anchor_quote, sha256=sha256_utf8(anchor_quote),
+                                      section=_section_at(section_spans, start, end))
+                claim["occurrences"].append(occurrence)
         claim["occurrences"].sort(key=lambda o: o["start"])
         # A second, valid occurrence must not erase an unresolved extractor row
         # for the same proposition. Preserve failure regardless of row order.
@@ -308,7 +337,7 @@ def build_claim_inventory(
         {req_id for claim in claims for req_id in claim["satisfies_req_ids"]} & mandatory_req_ids
     )
     return {
-        "schema_version": INVENTORY_SCHEMA_VERSION,
+        "schema_version": schema_version,
         "run_id": run_id,
         "iteration": iteration,
         "draft_sha256": sha256_utf8(draft_markdown),

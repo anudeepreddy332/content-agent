@@ -1,7 +1,6 @@
 # Evidence-aware verification — proposed ADR and shadow qualification
 
-**Decision status: PROPOSED — owner approval required for the production contract
-migration.** Dependency: PR #13 reviewed head
+**Decision status: APPROVED for narrow V2 implementation (2026-12-30); live qualification remains pending.** See [V2 qualification runbook](../V2_QUALIFICATION_RUNBOOK.md). The original ADR below records the reviewed design and its pre-implementation boundaries. Dependency: PR #13 reviewed head
 `64435a8efd5e80c14f590c716a3f6bbd9b082004`, keep open/draft/unmerged.
 This branch adds only this decision and a deterministic test-only feasibility
 spike; no production routing, prompt, schema, approval, retry or threshold changes.

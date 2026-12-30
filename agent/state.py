@@ -56,6 +56,8 @@ class AgentState(TypedDict):
     #  satisfies_req_ids, specificity, call_b_eligible}], satisfied_req_ids,
     #  counts}. Rebuilt from scratch on every verify pass; never reused across
     #  draft versions. Completeness vs the true draft content remains UNKNOWN.
+    evidence_contract: str
+    release_identity: dict | None
     claim_inventory: dict | None
 
     # Phase 4 Slice 2A/2b schema foundation: fixed brief-derived requirements,

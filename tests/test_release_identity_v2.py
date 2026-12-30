@@ -1,0 +1,37 @@
+import json
+import subprocess
+
+import pytest
+
+from agent import release_identity as release
+
+
+def make_checkout(path, content):
+    path.mkdir()
+    for name in ("uv.lock", "pyproject.toml", "config.py", "main.py", "Dockerfile"):
+        (path / name).write_text(content)
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    subprocess.run(["git", "-C", str(path), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(path), "-c", "user.name=Fixture", "-c",
+                    "user.email=fixture@example.invalid", "commit", "-qm", "fixture"], check=True)
+    return release.create_manifest(path, "evidence-v2")
+
+
+def test_offline_rollback_keeps_both_runtime_states(tmp_path, monkeypatch):
+    monkeypatch.setattr(release, "runtime_config", lambda: {"model": "fixture"})
+    stable, candidate = tmp_path / "stable", tmp_path / "candidate"
+    a, b = make_checkout(stable, "previous"), make_checkout(candidate, "newer")
+    for root, manifest in ((stable, a), (candidate, b)):
+        (root / "outputs").mkdir()
+        (root / "outputs" / "checkpoints.sqlite").write_bytes(manifest["git_sha"].encode())
+        (root / "outputs" / "release.json").write_text(json.dumps(manifest))
+    # Rollback selects previous immutable checkout plus its own state. It
+    # does not migrate or copy a checkpoint into another contract.
+    assert release.validate_manifest(candidate, b, "evidence-v2")["git_sha"] == b["git_sha"]
+    assert release.validate_manifest(stable, a, "evidence-v2")["git_sha"] == a["git_sha"]
+    with pytest.raises(ValueError):
+        release.validate_manifest(stable, b, "evidence-v2")
+    with pytest.raises(ValueError):
+        release.validate_manifest(stable, a, "evidence-v1")
+    for root, manifest in ((stable, a), (candidate, b)):
+        assert (root / "outputs" / "checkpoints.sqlite").read_bytes() == manifest["git_sha"].encode()

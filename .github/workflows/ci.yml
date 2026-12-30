@@ -5,7 +5,7 @@ concurrency:
 on:
   push:
   pull_request:
-    branches: [main]
+    branches: [main, codex/call-b-output-budget-recovery]
 
 jobs:
   lint:

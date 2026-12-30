@@ -135,6 +135,9 @@ def _recover_pending(run_id: str) -> dict | None:
         payload = _extract_interrupt({}, config)
     except Exception:
         return None
+    from agent.release_identity import compatible
+    if not compatible(getattr(snapshot, "values", {}) or {}):
+        return None
     if not isinstance(payload, dict) or payload.get("run_id") != run_id:
         return None
     reg = {"status": "queued", "initial_state": dict(getattr(snapshot, "values", {}) or {}),
@@ -173,6 +176,9 @@ def _resume_binding_valid(run_id: str, invoke_input, config: dict) -> bool:
         return False
     try:
         snapshot = GRAPH.get_state(config)
+        from agent.release_identity import compatible
+        if not compatible(getattr(snapshot, "values", {}) or {}):
+            return False
         pending = _extract_interrupt({}, config)
     except Exception:
         return False
