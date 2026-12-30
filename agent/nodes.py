@@ -21,7 +21,7 @@ from pathlib import Path
 from openai import OpenAI, RateLimitError, APIConnectionError, APITimeoutError, InternalServerError
 from dotenv import load_dotenv
 from agent import workflow
-from agent import anchor_recovery, evidence_v2
+from agent import anchor_recovery, evidence_v2, call_a
 from agent.runtime_guardrails import (
     GuardrailViolation, require_safe_run_input, require_safe_evidence, screen_evidence,
     require_safe_output, require_safe_provider_response, safe_exception,
@@ -1293,6 +1293,21 @@ def verify_node(state: AgentState) -> dict:
                         "provider_usage_status": "known" if anchor_slot["tokens"] is not None else "unknown",
                         "call_b_accounted_requests": sorted(accounted),
                         **workflow.terminal("execution_failed", "Reserved anchor recovery cannot safely be replayed.")}
+        if evidence_v2.contract(state) == evidence_v2.V2:
+            prior = call_a.lookup(state["run_id"], request_id)
+            if prior:
+                accounted = set(state.get("call_b_accounted_requests") or [])
+                marker = request_id + ":call_a"
+                tokens = sum(r["total_tokens"] or 0 for r in prior) if marker not in accounted else 0
+                cost = sum(r["cost"] or 0 for r in prior) if marker not in accounted else 0.0
+                known = all(r["total_tokens"] is not None and r["cost"] is not None for r in prior)
+                return {"verification_status": "verification_error", "claim_inventory": None,
+                        "grounding_report": [], "grounding_score": 0.0,
+                        "total_tokens": state.get("total_tokens", 0) + tokens,
+                        "total_cost_usd": state.get("total_cost_usd", 0) + cost,
+                        "provider_usage_status": "known" if known and state.get("provider_usage_status") != "unknown" else "unknown",
+                        "call_b_accounted_requests": sorted(accounted | {marker}),
+                        **workflow.terminal("execution_failed", "Reserved Call A extraction cannot safely be replayed.")}
     except Exception as exc:
         return {
             "verification_status": "verification_error",
@@ -1339,170 +1354,208 @@ def verify_node(state: AgentState) -> dict:
     verification_status = "completed"
     claim_response = None
 
-    try:
-        claim_response = _llm_call(
-            client,
-            model=DEEPSEEK_MODEL,
-            messages=[
-                {"role": "system", "content": inventory_system},
-                {"role": "user", "content": user_message},
-            ],
-            temperature=0.1,
-            max_tokens=CLAIM_INVENTORY_MAX_TOKENS,
-            extra_body={"thinking": {"type": "disabled"}},
-        )
-    except (RateLimitError, APIConnectionError, APITimeoutError, InternalServerError) as exc:
-        log.error("verify.inventory_transport_failed", run_id=state["run_id"], error=safe_exception(exc))
-        latency = int((time.time() - t_start) * 1000)
+    if v2:
+        messages = [{"role": "system", "content": inventory_system}, {"role": "user", "content": user_message}]
+        extraction = call_a.extract(state=state, verify_key=request_id, draft=draft_markdown,
+            messages=messages, model=DEEPSEEK_MODEL, transport=client.chat.completions.create, account=_journal_usage)
         trace = copy_trace(state)
-        record_verify(
-            trace,
-            iteration=iteration,
-            consumed=True,
-            draft_markdown=draft_markdown,
-            source_context="",
-            user_message=user_message,
-            verify_system_text=inventory_system,
-            web_sources=state.get("web_sources") or [],
-            kb_results=state.get("kb_results") or [],
-            raw_response=None,
-            parser_status="verification_error",
-            parse_error=safe_exception(exc),
-            pre_dedup_rows=[],
-            dropped_rows=[],
-            post_dedup_rows=[],
-            post_attribution_rows=[],
-        )
-        existing_latency = state.get("latency_ms", {})
-        existing_latency["verify"] = latency
-        return {
-            "grounding_report": [],
-            "grounding_score": 0.0,
-            "verification_status": "verification_error",
-            "claim_inventory": None,
-            "iteration_metrics": _append_verify_iteration_metrics(
-                state,
-                grounding_report=[],
-                verification_status="verification_error",
-                grounding_score=0.0,
-            ),
-            "latency_ms": existing_latency,
-            "semantic_trace": trace,
-        }
-
-    try:
-        require_safe_provider_response(claim_response)
-    except GuardrailViolation:
-        return {
-            "verification_status": "verification_error",
-            "total_tokens": state.get("total_tokens", 0) + claim_response.usage.total_tokens,
-            "total_cost_usd": state.get("total_cost_usd", 0) + _cost(claim_response.usage),
-            **workflow.terminal("policy_blocked", "Provider output rejected by privacy guardrail."),
-        }
-    diagnostic = new_output_diagnostic(
-        stage="claim_inventory", iteration=iteration,
-        quality_episode=state.get("quality_episode"),
-        quality_attempt=state.get("quality_attempts"),
-        requested_model=DEEPSEEK_MODEL, temperature=0.1,
-        max_tokens=CLAIM_INVENTORY_MAX_TOKENS, response_format=None, response=claim_response,
-    )
-    trace = copy_trace(state)
-    run_cost += _cost(claim_response.usage)
-    total_new_tokens += claim_response.usage.total_tokens
-    raw = claim_response.choices[0].message.content.strip()
-
-    try:
-        raw_claim_rows = parse_claim_inventory_rows(raw)
+        for diagnostic in extraction.diagnostics:
+            record_output_diagnostic(trace, iteration=iteration, diagnostic=diagnostic)
+        for attempt in extraction.attempts:
+            trace.setdefault("call_a_attempts", []).append(attempt)
+            log.info("verify.call_a_attempt", run_id=state["run_id"], **attempt)
+        run_cost, total_new_tokens = extraction.cost, extraction.tokens
+        raw, raw_claim_rows = extraction.raw, extraction.rows
+        if extraction.outcome != "completed":
+            outcome = extraction.outcome
+            length = outcome == "provider_length" or outcome.startswith("length_")
+            status = ("inventory_failed" if length or outcome == "schema_failed" else
+                      "parse_failed" if outcome == "malformed_json" else "verification_error")
+            message = ("Call A extraction output capacity exhausted; content redraft blocked (" + outcome + ")."
+                       if length else "Call A extraction failed (" + outcome + "); content redraft blocked.")
+            record_verify(trace, iteration=iteration, consumed=raw is not None, skip_reason=outcome,
+                draft_markdown=draft_markdown, source_context="", user_message=user_message,
+                verify_system_text=inventory_system, web_sources=state.get("web_sources") or [],
+                kb_results=state.get("kb_results") or [], raw_response=raw,
+                parser_status=status, parse_error=outcome, pre_dedup_rows=[], dropped_rows=[],
+                post_dedup_rows=[], post_attribution_rows=[])
+            terminal = ("policy_blocked" if outcome == "privacy_blocked" else
+                        "resource_exhausted" if outcome in ("initial_blocked_cost", "actual_cost_exhausted") else "execution_failed")
+            return {"verification_status": status, "claim_inventory": None, "grounding_report": [],
+                    "grounding_score": 0.0, "total_tokens": state.get("total_tokens", 0) + total_new_tokens,
+                    "total_cost_usd": state.get("total_cost_usd", 0) + run_cost,
+                    "provider_usage_status": "known" if extraction.usage_known and state.get("provider_usage_status") != "unknown" else "unknown",
+                    "call_b_accounted_requests": sorted({*(state.get("call_b_accounted_requests") or []), request_id + ":call_a"}),
+                    "latency_ms": {**state.get("latency_ms", {}), "verify": int((time.time() - t_start) * 1000)},
+                    "iteration_metrics": _append_verify_iteration_metrics(state, grounding_report=[],
+                        verification_status=status, grounding_score=0.0),
+                    "semantic_trace": trace, **workflow.terminal(terminal, message)}
         parser_status = "ok"
-    except (json.JSONDecodeError, ValueError, ValidationError) as exc:
-        finish_output_diagnostic(diagnostic, raw, exc)
-        record_output_diagnostic(trace, iteration=iteration, diagnostic=diagnostic)
-        log.error("verify.inventory_parse_failed", run_id=state["run_id"], error=safe_exception(exc))
-        verification_status = "parse_failed"
-        parser_status = "parse_failed"
-        parse_error = safe_exception(exc)
-        latency = int((time.time() - t_start) * 1000)
-        record_verify(
-            trace,
-            iteration=iteration,
-            consumed=True,
-            draft_markdown=draft_markdown,
-            source_context="",
-            user_message=user_message,
-            verify_system_text=inventory_system,
-            web_sources=state.get("web_sources") or [],
-            kb_results=state.get("kb_results") or [],
-            raw_response=raw,
-            parser_status=parser_status,
-            parse_error=parse_error,
-            pre_dedup_rows=[],
-            dropped_rows=[],
-            post_dedup_rows=[],
-            post_attribution_rows=[],
-        )
-        existing_latency = state.get("latency_ms", {})
-        existing_latency["verify"] = latency
-        return {
-            "grounding_report": [],
-            "grounding_score": 0.0,
-            "verification_status": verification_status,
-            "claim_inventory": None,
-            "iteration_metrics": _append_verify_iteration_metrics(
-                state,
-                grounding_report=[],
-                verification_status=verification_status,
-                grounding_score=0.0,
-            ),
-            "total_tokens": state.get("total_tokens", 0) + total_new_tokens,
-            "total_cost_usd": state.get("total_cost_usd", 0) + run_cost,
-            "latency_ms": existing_latency,
-            "semantic_trace": trace,
-        }
+    else:
+        try:
+            claim_response = _llm_call(
+                client,
+                model=DEEPSEEK_MODEL,
+                messages=[
+                    {"role": "system", "content": inventory_system},
+                    {"role": "user", "content": user_message},
+                ],
+                temperature=0.1,
+                max_tokens=CLAIM_INVENTORY_MAX_TOKENS,
+                extra_body={"thinking": {"type": "disabled"}},
+            )
+        except (RateLimitError, APIConnectionError, APITimeoutError, InternalServerError) as exc:
+            log.error("verify.inventory_transport_failed", run_id=state["run_id"], error=safe_exception(exc))
+            latency = int((time.time() - t_start) * 1000)
+            trace = copy_trace(state)
+            record_verify(
+                trace,
+                iteration=iteration,
+                consumed=True,
+                draft_markdown=draft_markdown,
+                source_context="",
+                user_message=user_message,
+                verify_system_text=inventory_system,
+                web_sources=state.get("web_sources") or [],
+                kb_results=state.get("kb_results") or [],
+                raw_response=None,
+                parser_status="verification_error",
+                parse_error=safe_exception(exc),
+                pre_dedup_rows=[],
+                dropped_rows=[],
+                post_dedup_rows=[],
+                post_attribution_rows=[],
+            )
+            existing_latency = state.get("latency_ms", {})
+            existing_latency["verify"] = latency
+            return {
+                "grounding_report": [],
+                "grounding_score": 0.0,
+                "verification_status": "verification_error",
+                "claim_inventory": None,
+                "iteration_metrics": _append_verify_iteration_metrics(
+                    state,
+                    grounding_report=[],
+                    verification_status="verification_error",
+                    grounding_score=0.0,
+                ),
+                "latency_ms": existing_latency,
+                "semantic_trace": trace,
+            }
 
-    finish_output_diagnostic(diagnostic, raw)
-    record_output_diagnostic(trace, iteration=iteration, diagnostic=diagnostic)
-    if diagnostic["response"]["finish_reason"] == "length":
-        # A parseable prefix is still incomplete when the provider reports
-        # length termination. Keep the true parser result; do not admit it to
-        # inventory construction or semantic Call B.
-        verification_status = "inventory_failed"
-        latency = int((time.time() - t_start) * 1000)
-        record_verify(
-            trace,
-            iteration=iteration,
-            consumed=True,
-            draft_markdown=draft_markdown,
-            source_context="",
-            user_message=user_message,
-            verify_system_text=inventory_system,
-            web_sources=state.get("web_sources") or [],
-            kb_results=state.get("kb_results") or [],
-            raw_response=raw,
-            parser_status=parser_status,
-            parse_error=None,
-            pre_dedup_rows=copy.deepcopy(raw_claim_rows),
-            dropped_rows=[],
-            post_dedup_rows=[],
-            post_attribution_rows=[],
+        try:
+            require_safe_provider_response(claim_response)
+        except GuardrailViolation:
+            return {
+                "verification_status": "verification_error",
+                "total_tokens": state.get("total_tokens", 0) + claim_response.usage.total_tokens,
+                "total_cost_usd": state.get("total_cost_usd", 0) + _cost(claim_response.usage),
+                **workflow.terminal("policy_blocked", "Provider output rejected by privacy guardrail."),
+            }
+        diagnostic = new_output_diagnostic(
+            stage="claim_inventory", iteration=iteration,
+            quality_episode=state.get("quality_episode"),
+            quality_attempt=state.get("quality_attempts"),
+            requested_model=DEEPSEEK_MODEL, temperature=0.1,
+            max_tokens=CLAIM_INVENTORY_MAX_TOKENS, response_format=None, response=claim_response,
         )
-        existing_latency = state.get("latency_ms", {})
-        existing_latency["verify"] = latency
-        return {
-            "grounding_report": [],
-            "grounding_score": 0.0,
-            "verification_status": verification_status,
-            "claim_inventory": None,
-            "iteration_metrics": _append_verify_iteration_metrics(
-                state,
-                grounding_report=[],
-                verification_status=verification_status,
-                grounding_score=0.0,
-            ),
-            "total_tokens": state.get("total_tokens", 0) + total_new_tokens,
-            "total_cost_usd": state.get("total_cost_usd", 0) + run_cost,
-            "latency_ms": existing_latency,
-            "semantic_trace": trace,
-        }
+        trace = copy_trace(state)
+        run_cost += _cost(claim_response.usage)
+        total_new_tokens += claim_response.usage.total_tokens
+        raw = claim_response.choices[0].message.content.strip()
+
+        try:
+            raw_claim_rows = parse_claim_inventory_rows(raw)
+            parser_status = "ok"
+        except (json.JSONDecodeError, ValueError, ValidationError) as exc:
+            finish_output_diagnostic(diagnostic, raw, exc)
+            record_output_diagnostic(trace, iteration=iteration, diagnostic=diagnostic)
+            log.error("verify.inventory_parse_failed", run_id=state["run_id"], error=safe_exception(exc))
+            verification_status = "parse_failed"
+            parser_status = "parse_failed"
+            parse_error = safe_exception(exc)
+            latency = int((time.time() - t_start) * 1000)
+            record_verify(
+                trace,
+                iteration=iteration,
+                consumed=True,
+                draft_markdown=draft_markdown,
+                source_context="",
+                user_message=user_message,
+                verify_system_text=inventory_system,
+                web_sources=state.get("web_sources") or [],
+                kb_results=state.get("kb_results") or [],
+                raw_response=raw,
+                parser_status=parser_status,
+                parse_error=parse_error,
+                pre_dedup_rows=[],
+                dropped_rows=[],
+                post_dedup_rows=[],
+                post_attribution_rows=[],
+            )
+            existing_latency = state.get("latency_ms", {})
+            existing_latency["verify"] = latency
+            return {
+                "grounding_report": [],
+                "grounding_score": 0.0,
+                "verification_status": verification_status,
+                "claim_inventory": None,
+                "iteration_metrics": _append_verify_iteration_metrics(
+                    state,
+                    grounding_report=[],
+                    verification_status=verification_status,
+                    grounding_score=0.0,
+                ),
+                "total_tokens": state.get("total_tokens", 0) + total_new_tokens,
+                "total_cost_usd": state.get("total_cost_usd", 0) + run_cost,
+                "latency_ms": existing_latency,
+                "semantic_trace": trace,
+            }
+
+        finish_output_diagnostic(diagnostic, raw)
+        record_output_diagnostic(trace, iteration=iteration, diagnostic=diagnostic)
+        if diagnostic["response"]["finish_reason"] == "length":
+            # A parseable prefix is still incomplete when the provider reports
+            # length termination. Keep the true parser result; do not admit it to
+            # inventory construction or semantic Call B.
+            verification_status = "inventory_failed"
+            latency = int((time.time() - t_start) * 1000)
+            record_verify(
+                trace,
+                iteration=iteration,
+                consumed=True,
+                draft_markdown=draft_markdown,
+                source_context="",
+                user_message=user_message,
+                verify_system_text=inventory_system,
+                web_sources=state.get("web_sources") or [],
+                kb_results=state.get("kb_results") or [],
+                raw_response=raw,
+                parser_status=parser_status,
+                parse_error=None,
+                pre_dedup_rows=copy.deepcopy(raw_claim_rows),
+                dropped_rows=[],
+                post_dedup_rows=[],
+                post_attribution_rows=[],
+            )
+            existing_latency = state.get("latency_ms", {})
+            existing_latency["verify"] = latency
+            return {
+                "grounding_report": [],
+                "grounding_score": 0.0,
+                "verification_status": verification_status,
+                "claim_inventory": None,
+                "iteration_metrics": _append_verify_iteration_metrics(
+                    state,
+                    grounding_report=[],
+                    verification_status=verification_status,
+                    grounding_score=0.0,
+                ),
+                "total_tokens": state.get("total_tokens", 0) + total_new_tokens,
+                "total_cost_usd": state.get("total_cost_usd", 0) + run_cost,
+                "latency_ms": existing_latency,
+                "semantic_trace": trace,
+            }
     # Deterministic inventory: exact anchoring, Python claim IDs, duplicate
     # merge, required⇒material override. Versioned by draft_sha256.
     claim_inventory = build_claim_inventory(

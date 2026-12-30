@@ -99,6 +99,8 @@ it with `outputs/` as a private artifact, not in Git.
 
 ## 2. Targeted stage qualification — offline reconstruction first
 
+For incident 3 (Call A output exhaustion), use the [exact workload replay](decisions/v2-call-a-output-exhaustion.md) before another supervised full run.
+
 ```bash
 INC="$HOME/PyCharmMiscProject/Agents/content-agent-pr13-5fb9361/outputs"
 RUN="$INC/runs/71c12ee6-f8f4-4d3c-bd93-f3d6033f751b.json"
@@ -175,7 +177,7 @@ uv run python scripts/verify_qualified_run.py --run-id '<actual run UUID>'
 ```
 
 Preserve the private telemetry JSON, archive bytes, checkpoint DB (after server
-stop including any WAL), Call B/anchor journals, release manifest and sanitized
+stop including any WAL), Call A/Call B/anchor journals, release manifest and sanitized
 logs. Independently inspect actual provider response telemetry, elapsed time,
 tokens/cost and technical article. All three must be consecutive successful
 full runs at the same unchanged reviewed candidate SHA, with independent real

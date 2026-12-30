@@ -178,6 +178,7 @@ def test_production_verify_node_v2_full_transport_roster(monkeypatch, tmp_path):
                                                    for s in r["support_spans"]], "blockers": []}
                                for r in observations]}
     client = verify_llm_client(json.dumps(raw), json.dumps(payload))
+    client._responses[0].choices[0].finish_reason = "stop"
     monkeypatch.setattr(nodes, "_get_client", lambda: client)
     result = nodes.verify_node(state)
     assert result["verification_status"] == "completed"
@@ -199,7 +200,9 @@ def test_production_anchor_recovery_accounted_once(monkeypatch, tmp_path):
     repaired = fake_response(json.dumps([{"row_id": 0, "claim_id": claim_id,
                                          "anchor_quote": proposition + "\nx = f(2)"}]))
     repaired.choices[0].finish_reason = "stop"
-    client = FakeLLMClient(responses=[fake_response(json.dumps([row(proposition, "x = f(2)", False)])),
+    initial = fake_response(json.dumps([row(proposition, "x = f(2)", False)]))
+    initial.choices[0].finish_reason = "stop"
+    client = FakeLLMClient(responses=[initial,
                                       repaired,
                                       fake_response(json.dumps({"observations": [{"claim_id": claim_id,
                                           "full_entailment": False, "support_quotes": [], "blockers": []}]}))])

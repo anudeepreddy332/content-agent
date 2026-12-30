@@ -26,6 +26,7 @@ def offline_regression_guard(request, monkeypatch):
 def isolated_call_b_journal(monkeypatch, tmp_path):
     """Keep durable request reservations local to each offline test case."""
     monkeypatch.setenv("CALL_B_JOURNAL_PATH", str(tmp_path / "call_b_requests.sqlite"))
+    monkeypatch.setenv("CALL_A_JOURNAL_PATH", str(tmp_path / "call_a_requests.sqlite"))
 
 
 @pytest.fixture(autouse=True)
