@@ -515,6 +515,43 @@ def test_reflection_success_failure_and_stage_identity(base_state, monkeypatch):
     assert _records(failed)[0]["parse"]["error_class"] == "JSONDecodeError"
 
 
+@pytest.mark.parametrize("content,parser_status", [
+    ('{"score": 10, "notes": "partial judge notes"}', "ok"),
+    ('{"score": 10, "notes": "unfinished', "failed"),
+    (None, "failed"),
+])
+def test_length_terminated_reflection_never_acquires_judge_provenance(
+    base_state, monkeypatch, content, parser_status,
+):
+    state = current_quality({
+        **base_state, "iterations": 1, "verification_status": "completed",
+        "grounding_report": [{"claim": "fact", "status": "verified", "blockers": []}],
+    }, build_inventory=True)
+    state["verification_identity"] = nodes.workflow.identity(state)
+    assert nodes.workflow.verification_eligible(state)
+    client = FakeLLMClient(response=_response(content, finish="length"))
+    monkeypatch.setattr(nodes, "_get_client", lambda: client)
+
+    result = nodes.workflow.reflect_step(state, run=nodes.reflect_node)
+    assert client.calls == 1
+    assert result["reflection_score"] == 0
+    assert result["reflection_provenance"] == {
+        "origin": "unavailable", "reason": "provider_length",
+        "provider_called": True, "parse_status": "failed",
+    }
+    assert result["terminal_status"] == "execution_failed"
+    assert result["terminal_message"] == "Reflection output capacity exhausted."
+    assert result["reflection_notes"] == result["terminal_message"]
+    assert not nodes.workflow.gate1_eligible({**state, **result})
+    assert nodes.route_after_reflect({**state, **result}) == "__end__"
+    assert result["total_tokens"] == state["total_tokens"] + 8000
+    assert result["total_cost_usd"] > state["total_cost_usd"]
+    diagnostic = _records(result)[0]
+    assert diagnostic["response"]["termination"] == "provider_length"
+    assert diagnostic["parse"]["status"] == parser_status
+    assert "partial judge notes" not in result["reflection_notes"]
+
+
 def test_distinct_attempts_roundtrip_and_no_new_raw_fields(base_state, monkeypatch, tmp_path):
     first = _diag(_response("first-secret-response"), original="first-secret-response")
     finish_output_diagnostic(first, "first-secret-response")

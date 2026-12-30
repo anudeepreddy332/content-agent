@@ -2271,7 +2271,7 @@ def reflect_node(state: AgentState) -> dict:
     latency = int((time.time() - t_start) * 1000)
     run_cost = _cost(response.usage)
 
-    raw = response.choices[0].message.content.strip()
+    raw = (response.choices[0].message.content or "").strip()
     if raw.startswith("```"):
         raw = raw.split("```")[1]
         if raw.startswith("json"): raw = raw[4:]
@@ -2304,6 +2304,18 @@ def reflect_node(state: AgentState) -> dict:
         reflection_provenance = _reflection_provenance(
             origin="fallback",
             reason="parse_failed",
+            provider_called=True,
+            parse_status="failed",
+        )
+    # JSON syntax alone cannot certify a judge response that the provider
+    # explicitly reports as incomplete. Keep parser telemetry independent of
+    # termination, but never allow partial judge scores or notes into review.
+    if diagnostic["response"]["termination"] == "provider_length":
+        reflection_score = 0
+        reflection_notes = "Reflection output capacity exhausted."
+        reflection_provenance = _reflection_provenance(
+            origin="unavailable",
+            reason="provider_length",
             provider_called=True,
             parse_status="failed",
         )

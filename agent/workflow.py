@@ -318,7 +318,10 @@ def reflect_step(state, *, run):
     if resource_stopped(current):
         update.update(terminal("resource_exhausted"))
     elif not executed:
-        update.update(terminal("execution_failed", "Reflection response was unusable."))
+        message = ("Reflection output capacity exhausted."
+                   if isinstance(provenance, dict) and provenance.get("reason") == "provider_length"
+                   else "Reflection response was unusable.")
+        update.update(terminal("execution_failed", message))
     elif not gate1_eligible(current):
         update.update(failure(current, "terminal_quality_exhausted"))
     return update
