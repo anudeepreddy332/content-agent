@@ -65,8 +65,10 @@ def validate_manifest(root, manifest, version):
             raise ValueError("tracked checkout is dirty")
         if sha != manifest.get("git_sha"):
             raise ValueError("release commit mismatch")
+    from agent.anchor_index import VERSION
     return {"git_sha": manifest["git_sha"], "identity_sha256": manifest["identity_sha256"],
-            "evidence_contract": version}
+            "evidence_contract": version,
+            **({"anchor_index_version": VERSION} if version == V2 else {})}
 
 
 def current_identity(version):

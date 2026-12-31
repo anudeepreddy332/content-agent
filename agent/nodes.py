@@ -21,7 +21,7 @@ from pathlib import Path
 from openai import OpenAI, RateLimitError, APIConnectionError, APITimeoutError, InternalServerError
 from dotenv import load_dotenv
 from agent import workflow
-from agent import anchor_recovery, evidence_v2, call_a
+from agent import anchor_recovery, evidence_v2, call_a, anchor_index
 from agent.runtime_guardrails import (
     GuardrailViolation, require_safe_run_input, require_safe_evidence, screen_evidence,
     require_safe_output, require_safe_provider_response, safe_exception,
@@ -1245,7 +1245,7 @@ def _append_verify_iteration_metrics(
     return iteration_metrics
 
 
-def verify_node(state: AgentState) -> dict:
+def verify_node(state: AgentState, *, anchor_only: bool = False) -> dict:
     """Phase-4 hybrid verifier: claim inventory + quote-based semantic engine.
 
     CALL A (claim_inventory_system, NO source context): atomic claim inventory
@@ -1342,7 +1342,19 @@ def verify_node(state: AgentState) -> dict:
     # shown to the extractor; the traced source_context is empty by design.
     user_message = _claim_inventory_user_message(state, draft_markdown)
     v2 = evidence_v2.contract(state) == evidence_v2.V2
-    inventory_system = CLAIM_INVENTORY_SYSTEM + (evidence_v2.PROMPT if v2 else "")
+    inventory_system = CLAIM_INVENTORY_SYSTEM + (evidence_v2.PROMPT + anchor_index.PROMPT if v2 else "")
+    index = None
+    if v2:
+        try:
+            index = anchor_index.DocumentIndex(draft_markdown)
+            user_message = index.user_message(user_message)
+            require_safe_output("indexed_claim_request", user_message)
+        except GuardrailViolation:
+            return {"verification_status": "inventory_failed",
+                    **workflow.terminal("policy_blocked", "Indexed source request rejected.")}
+        except (ValueError, RecursionError):
+            return {"verification_status": "inventory_failed",
+                    **workflow.terminal("execution_failed", "Draft source indexing failed.")}
 
     run_cost = 0.0
     total_new_tokens = 0
@@ -1564,7 +1576,7 @@ def verify_node(state: AgentState) -> dict:
         draft_markdown=draft_markdown,
         raw_claims=raw_claim_rows,
         brief_requirements=state.get("brief_requirements"),
-        schema_version=2 if v2 else 1,
+        schema_version=2 if v2 else 1, anchor_index=index,
     )
 
     # Fail closed (§19): no usable inventory, or any inventory claim whose
@@ -1573,7 +1585,7 @@ def verify_node(state: AgentState) -> dict:
     # inventory was established. The inventory remains present for audit.
     critical_failures = inventory_critical_failures(claim_inventory)
     if v2 and critical_failures:
-        messages = anchor_recovery.request_messages(draft_markdown, raw_claim_rows)
+        messages = anchor_recovery.request_messages(draft_markdown, raw_claim_rows, index=index)
         # Byte length is a deliberately conservative input-token bound. Do not
         # dispatch if the worst-case projected cost exceeds the existing cap.
         max_cost = (sum(len(m["content"].encode()) for m in messages) * DEEPSEEK_INPUT_COST_PER_M
@@ -1598,7 +1610,6 @@ def verify_node(state: AgentState) -> dict:
                     max_tokens=anchor_recovery.MAX_OUTPUT, timeout=min(60, LLM_TIMEOUT_S),
                     extra_body={"thinking": {"type": "disabled"}},
                 )
-                require_safe_provider_response(response)
                 recovery_tokens, recovery_cost = response.usage.total_tokens, _cost(response.usage)
                 recovery_completion = response.usage.completion_tokens
                 recovery_finish = response.choices[0].finish_reason
@@ -1606,22 +1617,20 @@ def verify_node(state: AgentState) -> dict:
                     recovery_finish = None
                 total_new_tokens += recovery_tokens
                 run_cost += recovery_cost
+                require_safe_provider_response(response)
                 if response.choices[0].finish_reason != "stop":
                     raise ValueError("anchor_recovery_incomplete")
-                repaired = anchor_recovery.repair(draft_markdown, raw_claim_rows, response.choices[0].message.content)
+                repaired = anchor_recovery.repair(draft_markdown, raw_claim_rows, response.choices[0].message.content, index=index)
                 candidate = build_claim_inventory(
                     run_id=state["run_id"], iteration=iteration, draft_markdown=draft_markdown,
-                    raw_claims=repaired, brief_requirements=state.get("brief_requirements"), schema_version=2)
+                    raw_claims=repaired, brief_requirements=state.get("brief_requirements"), schema_version=2, anchor_index=index)
                 if inventory_critical_failures(candidate):
                     raise ValueError("anchor_recovery_unresolved")
                 claim_inventory, raw_claim_rows = candidate, repaired
                 critical_failures = []
                 recovery_status = "succeeded"
         except GuardrailViolation:
-            return {"verification_status": "inventory_failed",
-                    "total_tokens": state.get("total_tokens", 0) + total_new_tokens,
-                    "total_cost_usd": state.get("total_cost_usd", 0) + run_cost,
-                    **workflow.terminal("policy_blocked", "Anchor recovery rejected by runtime guardrail.")}
+            recovery_status = "policy_blocked"
         except Exception:
             recovery_status = "failed"
         if reserved:
@@ -1642,6 +1651,13 @@ def verify_node(state: AgentState) -> dict:
         log.info("verify.anchor_recovery", run_id=state["run_id"], outcome=recovery_status,
                  unresolved_count=len(critical_failures), completion_budget=anchor_recovery.MAX_OUTPUT,
                  total_tokens=recovery_tokens, completion_tokens=recovery_completion, finish_reason=recovery_finish)
+        if recovery_status == "policy_blocked":
+            return {"verification_status": "inventory_failed", "claim_inventory": claim_inventory,
+                    "total_tokens": state.get("total_tokens", 0) + total_new_tokens,
+                    "total_cost_usd": state.get("total_cost_usd", 0) + run_cost,
+                    "provider_usage_status": "unknown" if reserved and recovery_tokens is None else "known",
+                    "call_b_accounted_requests": sorted({*(state.get("call_b_accounted_requests") or []), request_id + ":call_a"}),
+                    **workflow.terminal("policy_blocked", "Anchor recovery rejected by runtime guardrail.")}
         if reserved and recovery_tokens is None:
             return {"verification_status": "inventory_failed", "claim_inventory": claim_inventory,
                     "total_tokens": state.get("total_tokens", 0) + total_new_tokens,
@@ -1696,9 +1712,20 @@ def verify_node(state: AgentState) -> dict:
             "latency_ms": existing_latency,
             "semantic_trace": trace,
             **({"call_b_accounted_requests": sorted({*(state.get("call_b_accounted_requests") or []),
-                                                     request_id + ":call_a"})} if v2 else {}),
+                                                     request_id + ":call_a"}),
+                **workflow.terminal("execution_failed", "Claim inventory contains unresolved source anchors; content redraft blocked.")}
+               if v2 else {}),
         }
 
+    if anchor_only:
+        # Explicit isolated qualification stop, not a completed verification.
+        # Never emits a report or approval and does not dispatch Call B.
+        return {"anchor_qualification_status": "resolved", "verification_status": "not_started",
+                "claim_inventory": claim_inventory, "grounding_report": [],
+                "total_tokens": state.get("total_tokens", 0) + total_new_tokens,
+                "total_cost_usd": state.get("total_cost_usd", 0) + run_cost,
+                "semantic_trace": trace,
+                **workflow.terminal("execution_failed", "Isolated anchor qualification only; semantic verification not run.")}
     claim_roster = call_b_roster(claim_inventory)
     specificity_by_id = _specificity_by_claim_id_from_inventory(claim_inventory)
     manifest = build_evidence_manifest(

@@ -56,7 +56,14 @@ def test_initial_or_recovery_success_preserves_production_roster(monkeypatch, tr
     result = nodes.verify_node(state)
     assert result["verification_status"] == "completed"
     assert evidence_v2.valid_state({**state, **result})
-    assert result["claim_inventory"] == state["claim_inventory"]
+    from agent.anchor_index import DocumentIndex
+    from agent.claim_inventory import build_claim_inventory, parse_claim_inventory_rows
+    expected = build_claim_inventory(run_id=state["run_id"], iteration=state["iterations"],
+        draft_markdown=state["draft_markdown"], raw_claims=parse_claim_inventory_rows(raw),
+        brief_requirements=state.get("brief_requirements"), schema_version=2,
+        anchor_index=DocumentIndex(state["draft_markdown"]))
+    assert result["claim_inventory"] == expected
+    assert [c["claim_id"] for c in expected["claims"]] == [c["claim_id"] for c in state["claim_inventory"]["claims"]]
     assert result["total_tokens"] == 200 + (12000 if truncated else 0)
     assert result["total_cost_usd"] == pytest.approx(result["total_tokens"] / 2 * (0.27 + 1.10) / 1e6)
     assert len(calls) == 2 + truncated

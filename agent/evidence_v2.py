@@ -287,6 +287,36 @@ def valid_state(state):
         from agent.semantic_analyzer.contract import build_evidence_manifest
         if inventory_critical_failures(inventory) or any(compute_claim_id(c["claim_text"]) != c["claim_id"] for c in claims):
             return False
+        release_index = (state.get("release_identity") or {}).get("anchor_index_version")
+        if release_index is not None and inventory.get("anchor_index_version") != release_index:
+            return False
+        if inventory.get("anchor_index_version") is not None:
+            from agent.anchor_index import DocumentIndex, VERSION
+            from agent.claim_inventory import ANCHOR_UNRESOLVED, ANCHOR_BOUND, ANCHOR_BOUND_MULTIPLE
+            if inventory["anchor_index_version"] != VERSION:
+                return False
+            index = DocumentIndex(draft)
+            for claim in claims:
+                bindings = claim.get("anchor_bindings")
+                if (not isinstance(bindings, list) or not bindings
+                        or bindings[0]["anchor_quote"] != claim["anchor_quote"]
+                        or bindings[0]["section"] != claim["section"]
+                        or bindings[0]["claim_type"] != claim["claim_type"]):
+                    return False
+                expected = {}
+                for binding in bindings:
+                    if compute_claim_id(binding["claim_text"]) != claim["claim_id"]:
+                        return False
+                    status, spans = index.resolve(binding)
+                    if status in ANCHOR_UNRESOLVED:
+                        return False
+                    for a, b in spans:
+                        expected[a, b] = index.occurrence(a, b)
+                if (claim["occurrences"] != [expected[k] for k in sorted(expected)]
+                        or claim["anchor_validity"] != (ANCHOR_BOUND if len(expected) == 1 else ANCHOR_BOUND_MULTIPLE)):
+                    return False
+        elif any("anchor_bindings" in c or any("block_id" in o for o in c["occurrences"]) for c in claims):
+            return False
         sections = _draft_section_spans(draft)
         if any(o.get("section") != _section_at(sections, o["start"], o["end"])
                for c in claims for o in c["occurrences"]):
