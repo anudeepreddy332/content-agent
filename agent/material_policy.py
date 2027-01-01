@@ -28,6 +28,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from agent import evidence_v2
 from agent.claim_inventory import (
     MATERIAL_UNKNOWN,
     inventory_critical_failures,
@@ -236,6 +237,10 @@ def evaluate_material_policy(*, state: dict, max_iterations: int) -> MaterialPol
     grounding_report = state.get("grounding_report") or []
     draft_markdown = state.get("draft_markdown") or ""
     iterations = state.get("iterations", 0)
+
+    if not evidence_v2.valid_state(state):
+        return MaterialPolicyResult(material_safety_state="integrity_failure",
+                                    decision=MATERIAL_HITL, reason_codes=["evidence_contract_invalid"])
 
     # Absent inventory (pre-2A / hand-built test states): keep Slice-1
     # behavior only. The material/required-content layer is authoritative

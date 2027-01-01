@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
+from agent import evidence_v2
 from agent.html_policy import normalize_citation_url
 from agent.semantic_analyzer.contract import build_evidence_manifest
 from agent.semantic_analyzer.status_engine import sha256_utf8
@@ -53,6 +54,9 @@ def material_review_bundle(state: dict) -> dict:
     """Build only from current checkpoint state; never accept client source text."""
     from agent import workflow
 
+    v2 = evidence_v2.contract(state) == evidence_v2.V2
+    if not evidence_v2.valid_state(state):
+        raise EvidenceSignoffError("invalid evidence contract")
     inventory = state.get("claim_inventory")
     if not workflow.inventory_current(state) or not isinstance(inventory.get("claims"), list):
         raise EvidenceSignoffError("stale claim inventory")
@@ -92,12 +96,13 @@ def material_review_bundle(state: dict) -> dict:
             start, end = occurrence.get("start"), occurrence.get("end")
             if (type(start) is not int or type(end) is not int or start < 0
                     or end <= start or end > len(draft)
-                    or draft[start:end] != claim.get("anchor_quote")):
+                    or draft[start:end] != (occurrence.get("quote") if v2 else claim.get("anchor_quote"))):
                 raise EvidenceSignoffError("stale material-claim anchor")
             draft_contexts.append({"start": start, "end": end,
                                    "quote": draft[start:end], "context": _context(draft, start, end)})
         raw_spans = row.get("support_spans")
-        if not isinstance(raw_spans, list) or not raw_spans:
+        local = v2 and row.get("evidence_authority") == "local"
+        if not isinstance(raw_spans, list) or (not raw_spans and not local):
             raise EvidenceSignoffError("material claim has no bound support")
         support = [_bound_span(span, manifest) for span in raw_spans]
         blockers = []
@@ -113,13 +118,16 @@ def material_review_bundle(state: dict) -> dict:
             "draft_contexts": draft_contexts, "support_spans": support,
             "blockers": blockers, "limitations": list(row.get("reason_codes") or []),
             "materiality_rationale": claim.get("materiality_rationale"),
-            "requires_citation": claim.get("requires_citation"),
+            "requires_citation": False if local else claim.get("requires_citation"),
+            **({"evidence_authority": row["evidence_authority"],
+                "local_proof": row.get("local_proof")} if v2 else {}),
         })
     core = {
-        "contract_version": CONTRACT_VERSION,
+        "contract_version": "material-evidence-signoff-v2" if v2 else CONTRACT_VERSION,
         "run_id": state["run_id"],
         "draft_sha256": sha256_utf8(draft),
         "inventory_sha256": _digest(inventory),
+        **({"release_identity": state.get("release_identity"), "complete_roster_sha256": _digest(report)} if v2 else {}),
         "material_claim_ids": [claim["claim_id"] for claim in claims],
         "claims": claims,
     }
@@ -160,14 +168,17 @@ def validate_submission(state: dict, submission: dict, *, reviewer_id: str,
     if seen != set(bundle["material_claim_ids"]):
         raise EvidenceSignoffError("material roster was not covered")
     return {
-        "contract_version": CONTRACT_VERSION, "run_id": state["run_id"],
+        "contract_version": bundle["contract_version"], "run_id": state["run_id"],
         "review_id": review_id, "reviewer_id": reviewer_id, "origin": origin,
         "draft_sha256": bundle["draft_sha256"],
         "inventory_sha256": bundle["inventory_sha256"],
+        **({"release_identity": bundle["release_identity"], "complete_roster_sha256": bundle["complete_roster_sha256"]}
+           if bundle["contract_version"] == "material-evidence-signoff-v2" else {}),
         "material_claim_ids": bundle["material_claim_ids"],
         "evidence_binding_sha256": bundle["evidence_binding_sha256"],
         "claim_evidence_bindings": [
-            {"claim_id": claim["claim_id"], "spans": [
+            {"claim_id": claim["claim_id"], **({"local_proof_sha256": (claim.get("local_proof") or {}).get("proof_sha256")}
+                if bundle["contract_version"] == "material-evidence-signoff-v2" else {}), "spans": [
                 {"evidence_id": span["evidence_id"], "start": span["start"],
                  "end": span["end"], "source_sha256": span["source_sha256"]}
                 for span in claim["support_spans"]]}
@@ -200,6 +211,9 @@ def receipt_valid(state: dict, *, publishing: bool = False) -> bool:
                 "material_claim_ids", "evidence_binding_sha256"):
         if receipt.get(key) != bundle.get(key):
             return False
+    if bundle["contract_version"] == "material-evidence-signoff-v2" and any(
+            receipt.get(k) != bundle[k] for k in ("release_identity", "complete_roster_sha256")):
+        return False
     if (receipt.get("reviewer_id") != state.get("gate1_reviewer_id")
             or receipt.get("origin") != state.get("gate1_review_origin")):
         return False
@@ -208,7 +222,8 @@ def receipt_valid(state: dict, *, publishing: bool = False) -> bool:
     }:
         return False
     expected_bindings = [
-        {"claim_id": claim["claim_id"], "spans": [
+        {"claim_id": claim["claim_id"], **({"local_proof_sha256": (claim.get("local_proof") or {}).get("proof_sha256")}
+                if bundle["contract_version"] == "material-evidence-signoff-v2" else {}), "spans": [
             {"evidence_id": span["evidence_id"], "start": span["start"],
              "end": span["end"], "source_sha256": span["source_sha256"]}
             for span in claim["support_spans"]]}

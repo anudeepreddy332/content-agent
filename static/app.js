@@ -205,6 +205,11 @@ function renderMaterialReview(bundle){
       p.textContent = `Draft position ${occurrence.start}–${occurrence.end}: ${occurrence.context?.text || ""}`;
       card.appendChild(p);
     }
+    if(claim.local_proof){
+      const local = document.createElement("pre");
+      local.textContent = "Local static code proof (not an external citation): " + JSON.stringify(claim.local_proof, null, 2);
+      card.appendChild(local);
+    }
     for(const span of claim.support_spans || []){
       const source = document.createElement("div"); source.className = "evidence-source";
       const provenance = span.provenance || {};

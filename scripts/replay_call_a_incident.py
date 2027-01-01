@@ -65,6 +65,7 @@ def main():
     parser.add_argument("--checkpoints", type=Path, required=True)
     parser.add_argument("--iteration", type=int, required=True)
     parser.add_argument("--result-json", type=Path, help="Private, new local audit artifact (paid only)")
+    parser.add_argument("--v2", action="store_true", help="Use reviewed V2 extraction and occurrence contract")
     parser.add_argument("--execute-paid", action="store_true",
                         help="One logical Call A; requires separate explicit owner approval")
     args = parser.parse_args()
@@ -84,11 +85,18 @@ def main():
         if DEEPSEEK_MODEL != diagnostic["request"]["model"]:
             raise ValueError("configured model differs from original workload")
         from agent.nodes import _get_client, _llm_call, _cost, CLAIM_INVENTORY_SYSTEM, CLAIM_INVENTORY_MAX_TOKENS
+        from agent.evidence_v2 import PROMPT, V2
+        if args.v2:
+            from agent.release_identity import current_identity
+            if os.getenv("CONTENT_EVIDENCE_CONTRACT") != V2:
+                raise ValueError("V2 must be explicitly selected")
+            current_identity(V2)
+            write_private_result(args.result_json, {"status": "reserved", "control": "call-a-v2"})
         started = time.monotonic()
         response = _llm_call(_get_client(), model=DEEPSEEK_MODEL, temperature=0.1,
                              max_tokens=CLAIM_INVENTORY_MAX_TOKENS,
                              extra_body={"thinking": {"type": "disabled"}},
-                             messages=[{"role": "system", "content": CLAIM_INVENTORY_SYSTEM},
+                             messages=[{"role": "system", "content": CLAIM_INVENTORY_SYSTEM + (PROMPT if args.v2 else "")},
                                        {"role": "user", "content": user_message}])
         finish = response.choices[0].finish_reason
         print(json.dumps({"finish_reason": finish if finish in ("stop", "length") else None,
@@ -103,14 +111,15 @@ def main():
         rows = parse_claim_inventory_rows(response.choices[0].message.content.strip())
         result = build_claim_inventory(run_id=original["run_id"], iteration=args.iteration,
                                        draft_markdown=draft, raw_claims=rows,
-                                       brief_requirements=original["brief_requirements"])
+                                       brief_requirements=original["brief_requirements"], schema_version=2 if args.v2 else 1)
         before = {c["claim_id"] for c in original["claims"]}
         after = {c["claim_id"] for c in result["claims"]}
         print(json.dumps({"counts": result["counts"], "unresolved_ids": [
             r["claim_id"] for r in inventory_critical_failures(result)],
             "removed_claim_ids": sorted(before - after), "added_claim_ids": sorted(after - before)},
             sort_keys=True))
-        write_private_result(args.result_json, {
+        result_path = args.result_json.with_suffix(args.result_json.suffix + ".result.json") if args.v2 else args.result_json
+        write_private_result(result_path, {
             "inventory": result, "raw_row_count": len(rows),
             "finish_reason": finish, "completion_tokens": response.usage.completion_tokens,
             "total_tokens": response.usage.total_tokens, "estimated_cost_usd": _cost(response.usage),

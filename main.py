@@ -66,6 +66,11 @@ def _write_telemetry(state: dict):
         "slug": state.get("slug"),
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "prompt_version": state.get("prompt_version", "unknown"),
+        "evidence_contract": state.get("evidence_contract", "evidence-v1"),
+        "release_identity": state.get("release_identity"),
+        "evidence_authority_counts": {authority: sum(r.get("evidence_authority") == authority for r in report)
+                                     for authority in ("external", "local", "local_limitation")},
+        "fully_verified_rate": len(verified) / len(report) if report else None,
 
         # Per-file prompt hashes (M6a). Read from config, not state: the hashes
         # are a property of the checkout at write time, and this guarantees the
@@ -232,6 +237,13 @@ def _build_initial_state(
     supplied, requirements are normalized once at seed time and never silently
     discarded."""
     from agent.claim_inventory import normalize_brief_requirements
+    from agent.evidence_v2 import V1, V2
+
+    evidence_contract = os.environ.get("CONTENT_EVIDENCE_CONTRACT", V1)
+    if evidence_contract not in (V1, V2):
+        raise ValueError("Unknown evidence contract")
+    from agent.release_identity import current_identity
+    release_identity = current_identity(evidence_contract)
 
     require_safe_input("run_submission", topic, card_id, series, category, brief_requirements)
     return {
@@ -248,6 +260,8 @@ def _build_initial_state(
         "grounding_score": 0.0,
         "verification_status": "not_started",
         "claim_inventory": None,
+        "evidence_contract": evidence_contract,
+        "release_identity": release_identity,
         "brief_requirements": normalize_brief_requirements(brief_requirements),
         "reflection_score": 0,
         "reflection_notes": "",
