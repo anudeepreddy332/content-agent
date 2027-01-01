@@ -6,6 +6,7 @@ import pytest
 
 from agent import call_a, call_b_journal, evidence_v2, graph, nodes, workflow
 from tests.conftest import FakeLLMClient, fake_response
+from tests.coverage_fixtures import grouped
 from tests.test_evidence_v2 import EXTERNAL, state_for, row, SHAPE, LOOP, SELECT
 
 
@@ -24,7 +25,7 @@ def fixture():
     payload = {"observations": [{"claim_id": r["claim_id"], "full_entailment": r["full_entailment"],
                 "support_quotes": [{"evidence_id": s["evidence_id"], "quote": s["text"]} for s in r["support_spans"]],
                 "blockers": []} for r in obs]}
-    return state, json.dumps(raw), json.dumps(payload)
+    return state, grouped(state["draft_markdown"], raw), json.dumps(payload)
 
 
 def install(monkeypatch, responses):
@@ -57,9 +58,10 @@ def test_initial_or_recovery_success_preserves_production_roster(monkeypatch, tr
     assert result["verification_status"] == "completed"
     assert evidence_v2.valid_state({**state, **result})
     from agent.anchor_index import DocumentIndex
-    from agent.claim_inventory import build_claim_inventory, parse_claim_inventory_rows
+    from agent.claim_inventory import build_claim_inventory
+    from agent.extraction_coverage import CoverageDirectory
     expected = build_claim_inventory(run_id=state["run_id"], iteration=state["iterations"],
-        draft_markdown=state["draft_markdown"], raw_claims=parse_claim_inventory_rows(raw),
+        draft_markdown=state["draft_markdown"], raw_claims=CoverageDirectory(DocumentIndex(state["draft_markdown"])).parse(json.loads(raw))[0],
         brief_requirements=state.get("brief_requirements"), schema_version=2,
         anchor_index=DocumentIndex(state["draft_markdown"]))
     assert result["claim_inventory"] == expected
@@ -97,7 +99,7 @@ def test_persistently_truncated_graph_stops_without_redraft_or_call_b(monkeypatc
 
 
 @pytest.mark.parametrize("content,finish,category", [("[", "stop", "malformed_json"),
-    ('[{"unexpected": 1}]', "stop", "schema_failed"), ("[]", "stop", "schema_failed"),
+    ('[{"unexpected": 1}]', "stop", "coverage_failed"), ("[]", "stop", "coverage_failed"),
     ("[]", "content_filter", "incomplete_finish")])
 def test_other_extraction_failure_no_length_recovery(monkeypatch, content, finish, category):
     state, _, _ = fixture()

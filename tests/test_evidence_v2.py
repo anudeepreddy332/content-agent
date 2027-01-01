@@ -9,6 +9,7 @@ from agent.claim_inventory import build_claim_inventory
 from agent.evidence_signoff import material_review_bundle, receipt_valid
 from agent.reviewer_identity import reviewer_context
 from tests.signoff_fixtures import supported_signoff
+from tests.coverage_fixtures import grouped
 from tests.workflow_fixtures import current_quality
 
 SHAPE = "The code calls torch.randn with literal positional arguments (32, 64)."
@@ -177,7 +178,7 @@ def test_production_verify_node_v2_full_transport_roster(monkeypatch, tmp_path):
                                 "support_quotes": [{"evidence_id": s["evidence_id"], "quote": s["text"]}
                                                    for s in r["support_spans"]], "blockers": []}
                                for r in observations]}
-    client = verify_llm_client(json.dumps(raw), json.dumps(payload))
+    client = verify_llm_client(grouped(state["draft_markdown"], raw), json.dumps(payload))
     client._responses[0].choices[0].finish_reason = "stop"
     monkeypatch.setattr(nodes, "_get_client", lambda: client)
     result = nodes.verify_node(state)
@@ -197,10 +198,12 @@ def test_production_anchor_recovery_accounted_once(monkeypatch, tmp_path):
              "draft_markdown": draft, "draft_sections": {}, "web_sources": [], "kb_results": [],
              "evidence_contract": evidence_v2.V2, "total_tokens": 0, "total_cost_usd": 0.0}
     claim_id = compute_claim_id(proposition)
+    from agent.anchor_index import DocumentIndex
     repaired = fake_response(json.dumps([{"row_id": 0, "claim_id": claim_id,
-                                         "anchor_quote": proposition + "\nx = f(2)"}]))
+                                         "anchor_quote": proposition + "\nx = f(2)",
+                                         "anchor_block_id": DocumentIndex(draft).blocks[0].label}]))
     repaired.choices[0].finish_reason = "stop"
-    initial = fake_response(json.dumps([row(proposition, "x = f(2)", False)]))
+    initial = fake_response(grouped(draft, [row(proposition, "x = f(2)", False)]))
     initial.choices[0].finish_reason = "stop"
     client = FakeLLMClient(responses=[initial,
                                       repaired,

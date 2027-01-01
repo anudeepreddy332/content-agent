@@ -13,6 +13,7 @@ from agent.claim_inventory import (ANCHOR_AMBIGUOUS, ANCHOR_BOUND, ANCHOR_CONFLI
     ANCHOR_FAILED, build_claim_inventory, compute_claim_id, inventory_critical_failures)
 from agent.reviewer_identity import reviewer_context
 from tests.conftest import FakeLLMClient, fake_response
+from tests.coverage_fixtures import grouped
 from tests.signoff_fixtures import supported_signoff
 from tests.test_evidence_v2 import state_for
 
@@ -163,7 +164,7 @@ def graph_case(monkeypatch, base_state, tmp_path, *, reflection_finish="stop", c
     payload = {"observations": [{"claim_id": r["claim_id"], "full_entailment": r["full_entailment"],
         "support_quotes": [{"evidence_id": s["evidence_id"], "quote": s["text"]} for s in r["support_spans"]],
         "blockers": []} for r in observations]}
-    responses = [response(json.dumps(rows))]
+    responses = [response(grouped(draft, rows))]
     if corrupt or repair:
         # Bounded recovery returns the same misleading label; fail before Call B.
         responses += [response(json.dumps([{"row_id": 0, "claim_id": source[0]["claim_id"],
@@ -229,7 +230,7 @@ def test_isolated_anchor_only_stops_before_call_b(monkeypatch):
     rows = [row(c["claim_text"], c["anchor_quote"], label(idx, c["anchor_quote"]),
                 c["section"], c["claim_type"]) for c in state["claim_inventory"]["claims"]]
     state.update(card_id="FIX", series_context="", total_tokens=0, total_cost_usd=0.0)
-    client = FakeLLMClient(responses=[response(json.dumps(rows))])
+    client = FakeLLMClient(responses=[response(grouped(state["draft_markdown"], rows))])
     monkeypatch.setattr(nodes, "_get_client", lambda: client)
     result = nodes.verify_node(state, anchor_only=True)
     assert client.calls == 1 and result["anchor_qualification_status"] == "resolved"

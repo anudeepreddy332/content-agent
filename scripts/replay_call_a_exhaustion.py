@@ -83,7 +83,7 @@ def main():
     os.environ["CALL_A_JOURNAL_PATH"] = str(journal)
     result = call_a.extract(state=state, verify_key=nodes._verify_request_id(state), draft=draft,
         messages=messages, model=DEEPSEEK_MODEL, transport=nodes._get_client().chat.completions.create,
-        account=nodes._journal_usage)
+        account=nodes._journal_usage, historical_flat=True)
     inventory = None
     if result.outcome == "completed":
         inventory = build_claim_inventory(run_id=state["run_id"], iteration=args.iteration,

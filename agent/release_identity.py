@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 from agent.evidence_v2 import V1, V2, digest
+from agent.extraction_coverage import VERSION as CALL_A_RESPONSE_CONTRACT
 
 
 def _hash(path):
@@ -47,7 +48,8 @@ def create_manifest(root, version):
     if subprocess.check_output(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no"], text=True).strip():
         raise ValueError("tracked checkout is dirty")
     core = {"manifest_version": 1, "git_sha": sha, "evidence_contract": version,
-            "source_sha256": _source_hashes(root), "runtime_config": runtime_config()}
+            "source_sha256": _source_hashes(root), "runtime_config": runtime_config(),
+            **({"call_a_response_contract": CALL_A_RESPONSE_CONTRACT} if version == V2 else {})}
     return {**core, "identity_sha256": digest(core)}
 
 
@@ -55,6 +57,7 @@ def validate_manifest(root, manifest, version):
     root = Path(root).resolve()
     core = {key: value for key, value in manifest.items() if key != "identity_sha256"}
     if (manifest.get("manifest_version") != 1 or manifest.get("evidence_contract") != version
+            or (version == V2 and manifest.get("call_a_response_contract") != CALL_A_RESPONSE_CONTRACT)
             or manifest.get("identity_sha256") != digest(core)
             or manifest.get("source_sha256") != _source_hashes(root)
             or manifest.get("runtime_config") != runtime_config()):
@@ -68,7 +71,7 @@ def validate_manifest(root, manifest, version):
     from agent.anchor_index import VERSION
     return {"git_sha": manifest["git_sha"], "identity_sha256": manifest["identity_sha256"],
             "evidence_contract": version,
-            **({"anchor_index_version": VERSION} if version == V2 else {})}
+            **({"anchor_index_version": VERSION, "call_a_response_contract": CALL_A_RESPONSE_CONTRACT} if version == V2 else {})}
 
 
 def current_identity(version):

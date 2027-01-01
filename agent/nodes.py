@@ -21,7 +21,7 @@ from pathlib import Path
 from openai import OpenAI, RateLimitError, APIConnectionError, APITimeoutError, InternalServerError
 from dotenv import load_dotenv
 from agent import workflow
-from agent import anchor_recovery, evidence_v2, call_a, anchor_index
+from agent import anchor_recovery, evidence_v2, call_a, anchor_index, extraction_coverage
 from agent.runtime_guardrails import (
     GuardrailViolation, require_safe_run_input, require_safe_evidence, screen_evidence,
     require_safe_output, require_safe_provider_response, safe_exception,
@@ -130,6 +130,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 VERIFY_SYSTEM = Path("prompts/verify_system.md").read_text()  # historical; evals only
 CLAIM_INVENTORY_SYSTEM = Path("prompts/claim_inventory_system.md").read_text()
+CALL_A_COVERAGE_SYSTEM = Path("prompts/call_a_coverage_v1.md").read_text()
 CLAIM_INVENTORY_MAX_TOKENS = 12_000
 REFLECT_SYSTEM = Path("prompts/reflect_system.md").read_text()
 
@@ -1342,16 +1343,20 @@ def verify_node(state: AgentState, *, anchor_only: bool = False) -> dict:
     # shown to the extractor; the traced source_context is empty by design.
     user_message = _claim_inventory_user_message(state, draft_markdown)
     v2 = evidence_v2.contract(state) == evidence_v2.V2
-    inventory_system = CLAIM_INVENTORY_SYSTEM + (evidence_v2.PROMPT + anchor_index.PROMPT if v2 else "")
-    index = None
+    inventory_system = CLAIM_INVENTORY_SYSTEM + (evidence_v2.PROMPT + anchor_index.PROMPT + CALL_A_COVERAGE_SYSTEM if v2 else "")
+    index = coverage = None
     if v2:
         try:
             index = anchor_index.DocumentIndex(draft_markdown)
-            user_message = index.user_message(user_message)
+            coverage = extraction_coverage.CoverageDirectory(index)
+            user_message = coverage.user_message(index.user_message(user_message))
             require_safe_output("indexed_claim_request", user_message)
         except GuardrailViolation:
             return {"verification_status": "inventory_failed",
                     **workflow.terminal("policy_blocked", "Indexed source request rejected.")}
+        except extraction_coverage.CoverageError as exc:
+            return {"verification_status": "inventory_failed",
+                    **workflow.terminal("execution_failed", "Source-unit coverage preparation failed (" + str(exc) + ").")}
         except (ValueError, RecursionError):
             return {"verification_status": "inventory_failed",
                     **workflow.terminal("execution_failed", "Draft source indexing failed.")}
@@ -1369,7 +1374,8 @@ def verify_node(state: AgentState, *, anchor_only: bool = False) -> dict:
     if v2:
         messages = [{"role": "system", "content": inventory_system}, {"role": "user", "content": user_message}]
         extraction = call_a.extract(state=state, verify_key=request_id, draft=draft_markdown,
-            messages=messages, model=DEEPSEEK_MODEL, transport=client.chat.completions.create, account=_journal_usage)
+            messages=messages, model=DEEPSEEK_MODEL, transport=client.chat.completions.create, account=_journal_usage,
+            coverage=coverage)
         trace = copy_trace(state)
         for diagnostic in extraction.diagnostics:
             record_output_diagnostic(trace, iteration=iteration, diagnostic=diagnostic)
@@ -1378,10 +1384,18 @@ def verify_node(state: AgentState, *, anchor_only: bool = False) -> dict:
             log.info("verify.call_a_attempt", run_id=state["run_id"], **attempt)
         run_cost, total_new_tokens = extraction.cost, extraction.tokens
         raw, raw_claim_rows = extraction.raw, extraction.rows
+        trace.setdefault("call_a_coverage", []).append({
+            "iteration": iteration, "contract": extraction_coverage.VERSION,
+            "directory_sha256": coverage.sha256, "unit_count": len(coverage.units),
+            "required_count": sum(u.required for u in coverage.units),
+            "row_unit_ids": extraction.row_unit_ids, "structural_status": (
+                "pending_anchors" if extraction.outcome == "completed" else extraction.outcome),
+            "error": extraction.coverage_error})
+        coverage_trace = trace["call_a_coverage"][-1]
         if extraction.outcome != "completed":
             outcome = extraction.outcome
             length = outcome == "provider_length" or outcome.startswith("length_")
-            status = ("inventory_failed" if length or outcome == "schema_failed" else
+            status = ("inventory_failed" if length or outcome in ("schema_failed", "coverage_failed") else
                       "parse_failed" if outcome == "malformed_json" else "verification_error")
             message = ("Call A extraction output capacity exhausted; content redraft blocked (" + outcome + ")."
                        if length else "Call A extraction failed (" + outcome + "); content redraft blocked.")
@@ -1626,11 +1640,15 @@ def verify_node(state: AgentState, *, anchor_only: bool = False) -> dict:
                     raw_claims=repaired, brief_requirements=state.get("brief_requirements"), schema_version=2, anchor_index=index)
                 if inventory_critical_failures(candidate):
                     raise ValueError("anchor_recovery_unresolved")
+                coverage.validate_bindings(repaired, extraction.row_unit_ids)
                 claim_inventory, raw_claim_rows = candidate, repaired
                 critical_failures = []
                 recovery_status = "succeeded"
         except GuardrailViolation:
             recovery_status = "policy_blocked"
+        except extraction_coverage.CoverageError as exc:
+            recovery_status = "coverage_failed"
+            coverage_trace.update(structural_status="coverage_failed", error=str(exc))
         except Exception:
             recovery_status = "failed"
         if reserved:
@@ -1665,7 +1683,17 @@ def verify_node(state: AgentState, *, anchor_only: bool = False) -> dict:
                     "provider_usage_status": "unknown",
                     "call_b_accounted_requests": sorted({*(state.get("call_b_accounted_requests") or []), request_id + ":call_a"}),
                     **workflow.terminal("execution_failed", "Anchor recovery provider outcome unknown.")}
-    if not eligible_claims(claim_inventory) or critical_failures:
+    # Recheck the raw row-to-unit mapping after any permitted anchor correction,
+    # before deduplicated claims can authorize Call B. No extra provider request.
+    coverage_failed = False
+    if v2 and not critical_failures:
+        try:
+            coverage.validate_bindings(raw_claim_rows, extraction.row_unit_ids)
+            coverage_trace["structural_status"] = "passed"
+        except extraction_coverage.CoverageError as exc:
+            coverage_failed = True
+            coverage_trace.update(structural_status="coverage_failed", error=str(exc))
+    if not eligible_claims(claim_inventory) or critical_failures or coverage_failed:
         verification_status = "inventory_failed"
         latency = int((time.time() - t_start) * 1000)
         record_verify(
@@ -1713,11 +1741,19 @@ def verify_node(state: AgentState, *, anchor_only: bool = False) -> dict:
             "semantic_trace": trace,
             **({"call_b_accounted_requests": sorted({*(state.get("call_b_accounted_requests") or []),
                                                      request_id + ":call_a"}),
-                **workflow.terminal("execution_failed", "Claim inventory contains unresolved source anchors; content redraft blocked.")}
+                **workflow.terminal("execution_failed", "Claim inventory structural coverage failed; content redraft blocked."
+                    if coverage_failed or coverage_trace.get("error") else
+                    "Claim inventory contains unresolved source anchors; content redraft blocked.")}
                if v2 else {}),
         }
 
     if anchor_only:
+        if v2:
+            record_verify(trace, iteration=iteration, consumed=True, draft_markdown=draft_markdown,
+                source_context="", user_message=user_message, verify_system_text=inventory_system,
+                web_sources=state.get("web_sources") or [], kb_results=state.get("kb_results") or [],
+                raw_response=raw, parser_status="ok", pre_dedup_rows=copy.deepcopy(raw_claim_rows),
+                dropped_rows=[], post_dedup_rows=[], post_attribution_rows=[], claim_inventory=claim_inventory)
         # Explicit isolated qualification stop, not a completed verification.
         # Never emits a report or approval and does not dispatch Call B.
         return {"anchor_qualification_status": "resolved", "verification_status": "not_started",

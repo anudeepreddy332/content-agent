@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from agent.call_b_journal import digest
+from agent.extraction_coverage import CoverageError, VERSION as COVERAGE_VERSION
 from agent.claim_inventory import ClaimInventoryError, parse_claim_inventory_rows
 from agent.runtime_guardrails import GuardrailViolation, require_safe_output, require_safe_provider_response
 from agent.semantic_trace import new_output_diagnostic, finish_output_diagnostic
@@ -92,6 +93,8 @@ class Extraction:
     outcome: str = "journal_unavailable"
     rows: list = field(default_factory=list)
     raw: str | None = None
+    row_unit_ids: list = field(default_factory=list)
+    coverage_error: str | None = None
     diagnostics: list = field(default_factory=list)
     attempts: list = field(default_factory=list)
     tokens: int = 0
@@ -99,16 +102,28 @@ class Extraction:
     usage_known: bool = True
 
 
-def extract(*, state, verify_key, draft, messages, model, transport, account):
+def _unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise CoverageError("coverage_duplicate_field")
+        result[key] = value
+    return result
+
+
+def extract(*, state, verify_key, draft, messages, model, transport, account, coverage=None, historical_flat=False):
     """Production/replay adapter. Dispatch exactly the same messages on length.
 
     Transport must make one SDK request (no hidden retry). A failure with
     unknown provider consumption never authorizes a second request.
     """
+    if (coverage is None) != historical_flat or (coverage is not None and coverage.index.draft != draft):
+        raise ValueError("call_a_response_contract")
     result = Extraction()
     run_id = state["run_id"]
     identity_sha = digest({"draft": draft, "messages": messages, "model": model, "temperature": 0.1,
-                           "thinking": "disabled", "release": state.get("release_identity")})
+                           "thinking": "disabled", "release": state.get("release_identity"),
+                           "response_contract": "historical-flat" if historical_flat else COVERAGE_VERSION})
     initial = output_budget(draft)
     deadline = time.monotonic() + STAGE_TIMEOUT_S
     for kind, budget in (("initial", initial), ("recovery", recovery_budget(initial))):
@@ -139,7 +154,7 @@ def extract(*, state, verify_key, draft, messages, model, transport, account):
             break
         start = time.monotonic()
         usage, tokens, cost, finish = {}, None, None, None
-        diagnostic, raw, rows = None, None, []
+        diagnostic, raw, rows, row_unit_ids = None, None, [], []
         outcome = "transport_failed"
         try:
             response = transport(model=model, messages=copy.deepcopy(messages), temperature=0.1, max_tokens=budget,
@@ -165,15 +180,22 @@ def extract(*, state, verify_key, draft, messages, model, transport, account):
             content = response.choices[0].message.content
             raw = "" if content is None else content.strip()
             try:
-                parsed = json.loads(raw)
-                if not isinstance(parsed, list) or not parsed:
-                    raise ClaimInventoryError("nonempty JSON array required")
-                rows = parse_claim_inventory_rows(raw)
+                parsed = json.loads(raw) if historical_flat else json.loads(raw, object_pairs_hook=_unique_fields)
+                if historical_flat:
+                    if not isinstance(parsed, list) or not parsed:
+                        raise ClaimInventoryError("nonempty JSON array required")
+                    rows = parse_claim_inventory_rows(raw)
+                else:
+                    rows, row_unit_ids = coverage.parse(parsed)
                 finish_output_diagnostic(diagnostic, raw)
                 outcome = "completed"
             except Exception as exc:
                 finish_output_diagnostic(diagnostic, raw, exc)
-                outcome = "schema_failed" if isinstance(exc, ClaimInventoryError) else "malformed_json"
+                if isinstance(exc, CoverageError):
+                    outcome = "coverage_failed"
+                    result.coverage_error = str(exc)
+                else:
+                    outcome = "schema_failed" if isinstance(exc, ClaimInventoryError) else "malformed_json"
             if finish == "length":
                 outcome = "provider_length"
             elif finish != "stop":
@@ -210,6 +232,8 @@ def extract(*, state, verify_key, draft, messages, model, transport, account):
                 result.outcome = "actual_cost_exhausted"
             else:
                 result.rows = rows
+                result.row_unit_ids = row_unit_ids
+                result.coverage_error = None
             break
         if outcome != "provider_length":
             break

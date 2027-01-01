@@ -47,3 +47,16 @@ def test_dirty_checkout_and_synthetic_mode_rejected(tmp_path, monkeypatch):
     monkeypatch.setenv("HITL_TEST_MODE", "1")
     with pytest.raises(ValueError, match="real human approval"):
         release.current_identity("evidence-v2")
+
+
+def test_grouped_contract_version_is_required_even_with_recomputed_digest(tmp_path, monkeypatch):
+    from agent.extraction_coverage import VERSION
+    monkeypatch.setattr(release, "runtime_config", lambda: {"model": "fixture"})
+    root = tmp_path / "candidate"
+    manifest = make_checkout(root, "original")
+    assert manifest["call_a_response_contract"] == VERSION
+    assert release.validate_manifest(root, manifest, "evidence-v2")["call_a_response_contract"] == VERSION
+    manifest["call_a_response_contract"] = "historical-flat"
+    manifest["identity_sha256"] = release.digest({k:v for k,v in manifest.items() if k != "identity_sha256"})
+    with pytest.raises(ValueError):
+        release.validate_manifest(root, manifest, "evidence-v2")
